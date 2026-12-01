@@ -45,6 +45,7 @@ if (process.env.RESEND_API_KEY && process.env.RESEND_FROM_EMAIL) {
     async sendMail({ to, bcc, subject, text }) {
       const recipients = Array.isArray(to) ? to : [to];
       const payload = { from: resendFrom, to: recipients, subject, text };
+      if (process.env.RESEND_REPLY_TO) payload.reply_to = process.env.RESEND_REPLY_TO;
       if (bcc) {
         // Avoid duplicate delivery when the commissioner is also the recipient.
         const hidden = (Array.isArray(bcc) ? bcc : [bcc]).filter(
