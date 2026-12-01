@@ -128,6 +128,7 @@ async function sendEmail(to, subject, text) {
 /* Notification-only feature: disabled until explicit production readiness check.
    No ledger writes, settlement changes, new cron or historical replay. */
 const notificationSent = new Set();
+// Existing Resend idempotency is time-limited. Keep these features off until durable dedupe is available.
 let notificationTail = Promise.resolve();
 function notificationHtml({title, label = "OFFICIAL CLUBHOUSE COMMUNICATION", lines = [], stats = [], winner = false, competition = "fpl"}) {
   const esc = value => String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
@@ -143,10 +144,13 @@ function notificationMoney(amount) {
 function notificationSnapshot() {
   // Verify against SQLite, not the mutable memory cache. A skipped/failed persist cannot authorize mail.
   const min = Number(process.env.DLEAGUE_NOTIFICATION_MIN_MANAGERS || 0);
+  const minPayments = Number(process.env.DLEAGUE_NOTIFICATION_MIN_PAYMENTS || 0);
+  const minLedger = Number(process.env.DLEAGUE_NOTIFICATION_MIN_LEDGER || 0);
+  if (!Number.isInteger(minPayments) || minPayments < 1 || !Number.isInteger(minLedger) || minLedger < 1) return null;
   if (!Number.isInteger(min) || min < 1 || !db) return null;
   const read = key => JSON.parse(db.prepare("SELECT value FROM store WHERE key = ?").get(key)?.value || "null");
   const s = {managers:read("managers"),ledger:read("ledger"),payments:read("payments"),scores:read("scores"),settings:read("settings"),beefs:read("beefs"),sponsorships:read("sponsorships")};
-  if (!Array.isArray(s.managers) || s.managers.length < min || !Array.isArray(s.ledger) || !Array.isArray(s.payments) || !Array.isArray(s.scores) || !s.settings?.seasonName) return null;
+  if (!Array.isArray(s.managers) || s.managers.length < min || !Array.isArray(s.ledger) || !Array.isArray(s.payments) || s.payments.length < minPayments || s.ledger.length < minLedger || !Array.isArray(s.scores) || !s.settings?.seasonName) return null;
   return s;
 }
 function queueCompetitionNotice(job) {
@@ -157,7 +161,7 @@ function queueCompetitionNotice(job) {
     const s = notificationSnapshot();
     if (!s) { console.warn("[notifications] skipped: persistence readiness"); return; }
     const ids = new Set(job.entryIds || []);
-    const entries = s.ledger.filter(l => ids.has(l.id) && Number.isFinite(Number(l.amount)) && Number(l.amount) >= 0);
+    const entries = s.ledger.filter(l => ids.has(l.id) && Number.isFinite(Number(l.amount)) && Number(l.amount) >= 0 && (!l.at || (Date.parse(l.at)>=cutoff && Date.now()-Date.parse(l.at)<3600000)));
     if (!entries.length || entries.length !== ids.size) return;
     const eligible = comp => s.managers.filter(m=>s.payments.some(p=>p.managerId===m.id && p.competition===comp && p.status==="confirmed"));
     const name = id => s.managers.find(m=>m.id===id)?.displayName || "League manager";
@@ -167,6 +171,10 @@ function queueCompetitionNotice(job) {
     let scores = [];
     let comp = job.comp || "fpl";
     let label = job.label;
+    if (job.kind === "round") {
+      const floor = Number(process.env[comp==="ucl"?"DLEAGUE_FIRST_UCL_MD":"DLEAGUE_FIRST_FPL_GW"] || 0);
+      if (!Number.isInteger(floor) || floor<1 || job.round<floor) return;
+    }
     if (job.kind === "round") {
       audience = eligible(comp);
       if (!audience.length || [...totals.keys()].some(id=>!audience.some(m=>m.id===id))) return;
@@ -187,7 +195,13 @@ function queueCompetitionNotice(job) {
       label = (comp==="ucl"?"UCL MATCHDAY ":"FPL GAMEWEEK ")+job.round;
       job.points = byId;
     }
-    const result = [...totals].map(([id,amount])=>name(id)+" — "+notificationMoney(amount)).join("; ");
+    const result = [...totals].map(([id,amount])=>{
+      const mgr=s.managers.find(m=>m.id===id);
+      const club=comp==="ucl"?mgr?.uclClubName:mgr?.fplClubName;
+      const pts=job.points?.get(id);
+      const award=job.kind==="season"?entries.filter(l=>l.managerId===id).map(l=>l.note||l.type).join(", "):"";
+      return name(id)+(club?" ("+club+")":"")+(pts!==undefined?" — "+pts+" pts":"")+(award?" — "+award:"")+" — "+notificationMoney(amount);
+    }).join("; ");
     const seenEmails = new Set();
     // Each email is private; no recipient list exposure or commissioner BCC.
     for (const m of audience) {
@@ -199,13 +213,13 @@ function queueCompetitionNotice(job) {
       if (notificationSent.has(key)) continue;
       const won = totals.has(m.id);
       const points = job.points?.get(m.id);
-      const title = won ? (totals.size>1 ? "YOU ARE A JOINT WINNER!" : "CONGRATULATIONS, CHAMPION!") : "OFFICIAL RESULTS";
-      const lines = ["Hello "+(m.displayName||"Manager")+",",label+" has been settled.", "Winner"+(totals.size>1?"s":"")+": "+result+".",won?"Your prize of "+notificationMoney(totals.get(m.id))+" is credited to your DLeague ledger, not a bank transfer.":"Congratulations to the winner(s). Check the Clubhouse for details."];
+      const title = won ? (job.kind==="season" ? "CONGRATULATIONS ON YOUR SEASON AWARD!" : totals.size>1 ? "YOU ARE A JOINT WINNER!" : "CONGRATULATIONS, CHAMPION!") : "OFFICIAL RESULTS";
+      const lines = ["Hello "+(m.displayName||"Manager")+",",label+" has been settled.", (job.kind==="season"?"Award recipients": "Winner"+(totals.size>1?"s":""))+": "+result+".",won?"Your prize of "+notificationMoney(totals.get(m.id))+" is credited to your DLeague ledger, not a bank transfer.":"Congratulations to the winner(s). Check the Clubhouse for details."];
       const stats = [];
       if (points !== undefined) {
         stats.push(["YOUR SCORE",points+" pts"],["ROUND RANK",String(1+scores.filter(p=>p>points).length)]);
         lines.push("Gap to top score: "+(Math.max(...scores)-points)+" points.");
-        const club = comp==="ucl" ? m.ucl?.clubName : m.fplClubName || m.fpl?.clubName;
+        const club = comp==="ucl" ? m.uclClubName || m.ucl?.clubName : m.fplClubName || m.fpl?.clubName;
         if (club) lines.splice(1,0,"Club: "+club);
       }
       if(won) stats.push(["PRIZE CREDITED",notificationMoney(totals.get(m.id))]);
@@ -222,11 +236,98 @@ function queueCompetitionNotice(job) {
 }
 function queueNewLedgerNotice(s, before, job, allowedTypes) {
   try {
-    const entryIds = (s.ledger||[]).filter(l=>!before.has(l.id) && allowedTypes.includes(l.type)).map(l=>l.id);
+    const entryIds = (s.ledger||[]).filter(l=>!before.has(l.id) && allowedTypes.includes(l.type) && (job.kind!=="beef"||l.beefId===job.key)).map(l=>l.id);
     if(entryIds.length) queueCompetitionNotice({...job,entryIds});
   } catch(e) { console.warn("[notifications] enqueue skipped"); }
 }
 function notificationLedgerIds(s) { return new Set((s.ledger||[]).map(l=>l.id)); }
+
+
+/* Non-financial communications use their own switch and never change the league.
+   In production, enable only after the same persistence and dedupe review. */
+function queueInformationalNotice(job) {
+  if (DEMO_MODE || !process.env.RESEND_API_KEY || process.env.DLEAGUE_INFORMATIONAL_EMAILS !== "true") return;
+  const cutoff=Date.parse(process.env.DLEAGUE_NOTIFICATIONS_FROM||"");
+  if(!Number.isFinite(cutoff)||Date.now()<cutoff) return;
+  notificationTail=notificationTail.then(async()=>{
+    const s=notificationSnapshot();
+    if(!s)return;
+    const items=await job.build(s);
+    const sent=new Set();
+    for(const item of items||[]){
+      const email=String(item.email||"").trim().toLowerCase();
+      if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||sent.has(email))continue;
+      sent.add(email);
+      const key="dleague-"+crypto.createHash("sha256").update([s.settings.seasonName,job.key,email].join("|")).digest("hex");
+      if(notificationSent.has(key))continue;
+      try{
+        await mailer.sendMail({to:email,subject:item.subject,text:item.lines.join("\n\n"),html:notificationHtml(item),notificationKey:key});
+        notificationSent.add(key);
+        console.log("[notifications] accepted "+key);
+      }catch(e){console.warn("[notifications] send failed "+key);}
+      await new Promise(resolve=>setTimeout(resolve,600));
+    }
+  }).catch(e=>console.warn("[notifications] informational job failed"));
+}
+function paidNoticeManagers(s,comp){
+  return s.managers.filter(m=>s.payments.some(p=>p.managerId===m.id&&p.competition===comp&&p.status==="confirmed"));
+}
+function queueFplInformational(events){
+  if(process.env.DLEAGUE_INFORMATIONAL_EMAILS!=="true")return;
+  const deadline=events.filter(e=>!e.finished && Date.parse(e.deadline_time)>Date.now()).sort((a,b)=>Date.parse(a.deadline_time)-Date.parse(b.deadline_time))[0];
+  // Send only during the final 12 hours; no stale reminders.
+  if(deadline&&Date.parse(deadline.deadline_time)-Date.now()<=12*3600000){
+    queueInformationalNotice({key:"fpl-deadline:"+deadline.id,build:async s=>paidNoticeManagers(s,"fpl").map(m=>({
+      email:m.email,title:"YOUR NEXT DEADLINE",label:"FPL GAMEWEEK "+deadline.id,subject:"DLeague | GW"+deadline.id+" deadline reminder",
+      lines:["Hello "+m.displayName+",","Your FPL deadline is "+new Date(deadline.deadline_time).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"})+".","Review your squad before the deadline. Good luck!"]
+    }))});
+  }
+  // Official H2H fixtures only, with both point totals and a completed event.
+  const recent=events.filter(e=>e.finished&&Date.parse(e.deadline_time)>Date.now()-7*86400000).sort((a,b)=>b.id-a.id)[0];
+  const floor=Number(process.env.DLEAGUE_FIRST_FPL_GW||0);
+  if(recent&&floor>0&&recent.id>=floor){
+    queueInformationalNotice({key:"h2h:"+recent.id,build:async s=>{
+      const league=String(s.settings.leagueIds?.fplH2h||"");
+      if(!/^[1-9]\d*$/.test(league))return [];
+      const managers=paidNoticeManagers(s,"fpl");
+      const map=new Map(managers.filter(m=>m.fpl?.teamId).map(m=>[String(m.fpl.teamId),m]));
+      const out=[];
+      for(let page=1;page<=20;page++){
+        const data=await safeFetchJSON(FPL_BASE+"/leagues-h2h-matches/league/"+league+"/?event="+recent.id+"&page="+page);
+        if(!data||!Array.isArray(data.results)||typeof data.has_next!=="boolean")return [];
+        for(const match of data.results){
+          if(Number(match.event)!==recent.id||typeof match.entry_1_points!=="number"||typeof match.entry_2_points!=="number")continue;
+          const a=map.get(String(match.entry_1_entry)),b=map.get(String(match.entry_2_entry));
+          if(!a||!b||a.id===b.id)continue;
+          for(const [me,op,p,q] of [[a,b,match.entry_1_points,match.entry_2_points],[b,a,match.entry_2_points,match.entry_1_points]]){
+            out.push({email:me.email,title:p>q?"HEAD-TO-HEAD VICTORY":p<q?"HEAD-TO-HEAD RESULT":"HEAD-TO-HEAD DRAW",label:"FPL GW"+recent.id+" H2H",subject:"DLeague | GW"+recent.id+" H2H result",lines:["Hello "+me.displayName+",","Your official H2H result against "+op.displayName+": "+p+"–"+q+".",p>q?"Congratulations!":p<q?"Onto the next gameweek.":"Honours even."],stats:[["YOUR SCORE",p],["OPPONENT",q]],winner:p>q});
+          }
+        }
+        if(!data.has_next)return out;
+      }
+      return [];
+    }});
+  }
+}
+function queueMonthlyWalletNotice(){
+  if(process.env.DLEAGUE_MONTHLY_STATEMENTS!=="true")return;
+  // Nigeria calendar month, only first local day. No historical catch-up.
+  const date=new Date(Date.now()+3600000);
+  if(date.getUTCDate()!==1)return;
+  const end=Date.UTC(date.getUTCFullYear(),date.getUTCMonth(),1)-3600000;
+  const start=Date.UTC(date.getUTCFullYear(),date.getUTCMonth()-1,1)-3600000;
+  const period=new Date(start+3600000).toISOString().slice(0,7);
+  queueInformationalNotice({key:"wallet:"+period,build:async s=>s.managers.map(m=>{
+    const rows=s.ledger.filter(l=>l.managerId===m.id);
+    // Undated legacy entries cannot be assigned safely to a statement period.
+    if(!rows.length||rows.some(l=>!Number.isFinite(Date.parse(l.at))||!Number.isFinite(Number(l.amount))))return null;
+    const opening=rows.filter(l=>Date.parse(l.at)<start).reduce((n,l)=>n+Number(l.amount),0);
+    const month=rows.filter(l=>Date.parse(l.at)>=start&&Date.parse(l.at)<end);
+    const credits=month.filter(l=>Number(l.amount)>0).reduce((n,l)=>n+Number(l.amount),0);
+    const debits=month.filter(l=>Number(l.amount)<0).reduce((n,l)=>n-Number(l.amount),0);
+    return {email:m.email,title:"YOUR WALLET STATEMENT",label:period,subject:"DLeague | Wallet statement "+period,lines:["Hello "+m.displayName+",","Your private ledger summary for "+period+".","Opening balance: "+notificationMoney(opening),"Closing balance: "+notificationMoney(opening+credits-debits),"This is a Clubhouse ledger summary, not a bank statement."],stats:[["CREDITS",notificationMoney(credits)],["DEBITS",notificationMoney(debits)]]};
+  }).filter(Boolean)});
+}
 
 // Security & limits
 app.use(helmet({
@@ -1678,6 +1779,7 @@ async function confirmPayment(managerId, competition, reference, amount, paystac
     s.sponsorships.push({
       id: generateId("sp"),
       sponsor: mgr.displayName,
+      sponsorManagerId: mgr.id,
       amount: payment.amount,
       target: payment.sponsorTarget,
       status: 'active'
@@ -2380,6 +2482,7 @@ async function settleSponsoredAwards(round) {
     console.log(`[SponsoredAwards] Skipping pre-season round ${round}`);
     return;
   }
+  const noticeSponsors = (s.sponsorships||[]).filter(sp=>["active","pending"].includes(sp.status));
   // Group sponsorships by target, sum pot
   const byTarget = {};
   (s.sponsorships || []).forEach(sp => {
@@ -2421,7 +2524,7 @@ async function settleSponsoredAwards(round) {
     }
   });
   await persistStore();
-  queueNewLedgerNotice(s,notificationBefore,{kind:"sponsored",key:"fpl:"+round,label:"GW"+round+" SPONSORED AWARDS"},["award_win"]);
+  queueNewLedgerNotice(s,notificationBefore,{kind:"sponsored",key:"fpl:"+round,label:"GW"+round+" SPONSORED AWARDS",audience:noticeSponsors.filter(sp=>sp.status==="settled").map(sp=>sp.sponsorManagerId).filter(Boolean)},["award_win"]);
 }
 
 // Settle a beef: total pot = #participants * stake. 90% to winner, 10% house cut immediate to 1st/2nd runner-up pots (60/40).
@@ -2645,7 +2748,7 @@ async function autoAwardPresets(comp, round) {
         // reduce or mark settled
         activePresets.forEach(sp => sp.status = 'settled');
         await persistStore();
-        queueNewLedgerNotice(s,notificationBefore,{kind:'preset',key:comp+':'+round,comp,label:'ROUND '+round+' PRESET AWARDS'},['preset_award']);
+        queueNewLedgerNotice(s,notificationBefore,{kind:'preset',key:comp+':'+round,comp,label:'ROUND '+round+' PRESET AWARDS',audience:activePresets.map(sp=>sp.sponsorManagerId).filter(Boolean)},['preset_award']);
       }
     }
   }
@@ -2976,6 +3079,7 @@ async function syncFPL(roundsToSync = null) {
   }
 
   await logEvent("sync_fpl_completed", { rounds, managers: s.managers.length });
+  try { queueFplInformational(bootstrap.events); queueMonthlyWalletNotice(); } catch(e) { console.warn("[notifications] informational trigger skipped"); }
   return { ok: true };
 }
 
@@ -5576,6 +5680,7 @@ app.post("/api/sponsor", async (req, res) => {
   s.sponsorships.push({
     id: generateId("sp"),
     sponsor: sponsorName || mgr.displayName,
+    sponsorManagerId: mgr.id,
     amount,
     target,
     status: 'active'
