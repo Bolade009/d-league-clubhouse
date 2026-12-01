@@ -37,9 +37,41 @@ const FPL_BASE = "https://fantasy.premierleague.com/api";
 const { fetchH2HFixtures } = require("./h2h-fixtures");
 const { snapshotCounts, validateSnapshot } = require("./backup-validation");
 
-// Optional email transport (set SMTP_* in env on Render for real emails)
+// Prefer HTTPS email delivery when explicitly configured; retain legacy SMTP otherwise.
 let mailer = null;
-if (process.env.SMTP_HOST) {
+if (process.env.RESEND_API_KEY && process.env.RESEND_FROM_EMAIL) {
+  const resendFrom = process.env.RESEND_FROM_EMAIL;
+  mailer = {
+    async sendMail({ to, bcc, subject, text }) {
+      const recipients = Array.isArray(to) ? to : [to];
+      const payload = { from: resendFrom, to: recipients, subject, text };
+      if (process.env.RESEND_REPLY_TO) payload.reply_to = process.env.RESEND_REPLY_TO;
+      if (bcc) {
+        // Avoid duplicate delivery when the commissioner is also the recipient.
+        const hidden = (Array.isArray(bcc) ? bcc : [bcc]).filter(
+          address => !recipients.some(recipient => String(recipient).toLowerCase() === String(address).toLowerCase())
+        );
+        if (hidden.length) payload.bcc = hidden;
+      }
+      const response = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(8000)
+      });
+      if (!response.ok) {
+        throw new Error(`Resend email API returned HTTP ${response.status}`);
+      }
+      const result = await response.json();
+      if (!result.id) throw new Error("Resend did not return a message ID");
+      return { messageId: result.id };
+    }
+  };
+  console.log("[mailer] HTTPS email transport configured (Resend)");
+} else if (process.env.SMTP_HOST) {
   try {
     mailer = nodemailer.createTransport({
       host: process.env.SMTP_HOST,
