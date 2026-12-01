@@ -47,7 +47,9 @@ if (process.env.RESEND_API_KEY && process.env.RESEND_FROM_EMAIL) {
       const payload = { from: resendFrom, to: recipients, subject, text };
       if (html) payload.html = html;
       if (process.env.RESEND_REPLY_TO) payload.reply_to = process.env.RESEND_REPLY_TO;
-      if (!payload.html && process.env.DLEAGUE_BRANDED_EMAIL === "true") payload.html = notificationHtml({ title: subject, lines: String(text || "").split("\n") });
+      if (!payload.html && process.env.DLEAGUE_BRANDED_EMAIL === "true") {
+        try { payload.html = notificationHtml({ title: subject, lines: String(text || "").split("\n") }); } catch(e) { /* Existing plain-text delivery remains available. */ }
+      }
       if (bcc) {
         // Avoid duplicate delivery when the commissioner is also the recipient.
         const hidden = (Array.isArray(bcc) ? bcc : [bcc]).filter(
@@ -171,6 +173,15 @@ function queueCompetitionNotice(job) {
     let scores = [];
     let comp = job.comp || "fpl";
     let label = job.label;
+    if (job.kind==="season") {
+      if(comp==="fpl") {
+        const official=await safeFetchJSON(FPL_BASE+"/bootstrap-static/");
+        if(!official?.events?.some(e=>e.id===38&&e.finished))return;
+      } else {
+        // No public UEFA fantasy results feed. Require final admin scores for every paid participant.
+        if(!eligible("ucl").length||!eligible("ucl").every(m=>s.scores.some(sc=>sc.managerId===m.id&&sc.competition==="ucl"&&Number(sc.round)===17&&sc.isFinal===true&&sc.source==="manual-admin"&&!sc.simulated&&typeof sc.points==="number")))return;
+      }
+    }
     if (job.kind === "round") {
       const floor = Number(process.env[comp==="ucl"?"DLEAGUE_FIRST_UCL_MD":"DLEAGUE_FIRST_FPL_GW"] || 0);
       if (!Number.isInteger(floor) || floor<1 || job.round<floor) return;
@@ -199,7 +210,7 @@ function queueCompetitionNotice(job) {
       const mgr=s.managers.find(m=>m.id===id);
       const club=comp==="ucl"?mgr?.uclClubName:mgr?.fplClubName;
       const pts=job.points?.get(id);
-      const award=job.kind==="season"?entries.filter(l=>l.managerId===id).map(l=>l.note||l.type).join(", "):"";
+      const award=["season","sponsored","preset"].includes(job.kind)?entries.filter(l=>l.managerId===id).map(l=>l.note||l.type).join(", "):"";
       return name(id)+(club?" ("+club+")":"")+(pts!==undefined?" — "+pts+" pts":"")+(award?" — "+award:"")+" — "+notificationMoney(amount);
     }).join("; ");
     const seenEmails = new Set();
@@ -213,7 +224,7 @@ function queueCompetitionNotice(job) {
       if (notificationSent.has(key)) continue;
       const won = totals.has(m.id);
       const points = job.points?.get(m.id);
-      const title = won ? (job.kind==="season" ? "CONGRATULATIONS ON YOUR SEASON AWARD!" : totals.size>1 ? "YOU ARE A JOINT WINNER!" : "CONGRATULATIONS, CHAMPION!") : "OFFICIAL RESULTS";
+      const title = won ? (job.kind==="season" || job.kind==="sponsored" || job.kind==="preset" ? "CONGRATULATIONS ON YOUR AWARD!" : totals.size>1 ? "YOU ARE A JOINT WINNER!" : "CONGRATULATIONS, CHAMPION!") : "OFFICIAL RESULTS";
       const lines = ["Hello "+(m.displayName||"Manager")+",",label+" has been settled.", (job.kind==="season"?"Award recipients": "Winner"+(totals.size>1?"s":""))+": "+result+".",won?"Your prize of "+notificationMoney(totals.get(m.id))+" is credited to your DLeague ledger, not a bank transfer.":"Congratulations to the winner(s). Check the Clubhouse for details."];
       const stats = [];
       if (points !== undefined) {
@@ -1981,6 +1992,9 @@ async function settleWeeklyPot(comp, round) {
   const s = await loadStore();
   const eligible = getEligibleManagers(comp);
   const paidCount = eligible.filter(m => isFullyPaidFor(m, comp)).length;
+  // Notification-only snapshot: UCL settlement itself can promote scores to final.
+  // Do not announce unless all eligible UCL entries were final before settlement.
+  const noticeUclFinal = comp!=="ucl" || eligible.every(m=>(s.scores||[]).some(sc=>sc.managerId===m.id && sc.competition==="ucl" && Number(sc.round)===Number(round) && sc.isFinal===true && !sc.simulated && sc.source==="manual-admin" && typeof sc.points==="number"));
   if (paidCount === 0) return 0;
 
   const pot = calculateRoundPot(comp, round, paidCount);
@@ -2109,7 +2123,7 @@ async function settleWeeklyPot(comp, round) {
   writeAtomicCollection('ledger', s.ledger || []);
   await persistStore();
   await logEvent("pot_settled", { comp, round, winners: tiedWinners.map(w => w.managerId), amount: pot.winnerShare });
-  if (!alreadyWin && Number.isInteger(Number(round)) && Number(round)>0) queueCompetitionNotice({kind:"round", key:comp+":"+round, comp, round:Number(round), entryIds:(s.ledger||[]).filter(l=>l.type==="weekly_win" && l.competition===comp && Number(l.round)===Number(round)).map(l=>l.id)});
+  if (!alreadyWin && noticeUclFinal && Number.isInteger(Number(round)) && Number(round)>0) queueCompetitionNotice({kind:"round", key:comp+":"+round, comp, round:Number(round), entryIds:(s.ledger||[]).filter(l=>l.type==="weekly_win" && l.competition===comp && Number(l.round)===Number(round)).map(l=>l.id)});
 
   return pot.winnerShare;
 }
@@ -5557,8 +5571,9 @@ app.post("/api/wallet/request-payout", async (req, res) => {
     await sendEmail(ADMIN_EMAIL, `D League Payout AUTO FAILED: ${mgr.displayName} - ₦${amountToBank}`, adminText);
   }
 
+  const noticePayoutId = generateId("ldg");
   s.ledger.push({
-    id: generateId("ldg"),
+    id: noticePayoutId,
     type: entryType,
     managerId: mgr.id,
     amount: -totalDebit,
@@ -5571,7 +5586,8 @@ app.post("/api/wallet/request-payout", async (req, res) => {
   await persistStore();
 
   if (process.env.DLEAGUE_BRANDED_EMAIL === "true") {
-    const entry = s.ledger[s.ledger.length-1];
+    let entry;
+    try { entry = notificationSnapshot()?.ledger.find(l=>l.id===noticePayoutId); } catch(e) { console.warn("[notifications] payout acknowledgement skipped"); }
     if(entry?.managerId===mgr.id && ["payout_requested","payout_completed"].includes(entry.type)) {
       // Acknowledge the request only; Paystack pending is not proof of bank delivery.
       const subject = "DLeague | Payout request received";
