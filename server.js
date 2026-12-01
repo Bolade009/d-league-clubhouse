@@ -130,7 +130,15 @@ async function sendEmail(to, subject, text) {
 /* Notification-only feature: disabled until explicit production readiness check.
    No ledger writes, settlement changes, new cron or historical replay. */
 const notificationSent = new Set();
-// Existing Resend idempotency is time-limited. Keep these features off until durable dedupe is available.
+// Hash-only receipts are persisted inside the existing backed-up settings collection.
+function noticeAlreadySent(key,s) { return notificationSent.has(key) || !!s.settings?.notificationReceipts?.[key]; }
+async function rememberNotice(key) {
+  notificationSent.add(key);
+  const s=await loadStore();
+  s.settings.notificationReceipts=s.settings.notificationReceipts||{};
+  s.settings.notificationReceipts[key]=nowISO();
+  await persistStore();
+}
 let notificationTail = Promise.resolve();
 function notificationHtml({title, label = "OFFICIAL CLUBHOUSE COMMUNICATION", lines = [], stats = [], winner = false, competition = "fpl"}) {
   const esc = value => String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
@@ -221,7 +229,7 @@ function queueCompetitionNotice(job) {
       if (seenEmails.has(email)) continue;
       seenEmails.add(email);
       const key = "dleague-" + crypto.createHash("sha256").update([s.settings.seasonName,job.kind,job.key,email].join("|")).digest("hex");
-      if (notificationSent.has(key)) continue;
+      if (noticeAlreadySent(key,s)) continue;
       const won = totals.has(m.id);
       const points = job.points?.get(m.id);
       const title = won ? (job.kind==="season" || job.kind==="sponsored" || job.kind==="preset" ? "CONGRATULATIONS ON YOUR AWARD!" : totals.size>1 ? "YOU ARE A JOINT WINNER!" : "CONGRATULATIONS, CHAMPION!") : "OFFICIAL RESULTS";
@@ -237,7 +245,7 @@ function queueCompetitionNotice(job) {
       const subject = won ? "🏆 DLeague | "+label+" — Winner" : "DLeague | "+label+" — Official results";
       try {
         await mailer.sendMail({to:m.email,subject,text:lines.join("\n\n"),html:notificationHtml({title,label,lines,stats,winner:won,competition:comp}),notificationKey:key});
-        notificationSent.add(key);
+        await rememberNotice(key);
         console.log("[notifications] accepted "+key);
       } catch(e) { console.warn("[notifications] send failed "+key+" "+String(e.message).slice(0,120)); }
       // Stay below the default sending-rate limit. Never wait inside the financial transaction.
@@ -270,10 +278,10 @@ function queueInformationalNotice(job) {
       if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||sent.has(email))continue;
       sent.add(email);
       const key="dleague-"+crypto.createHash("sha256").update([s.settings.seasonName,job.key,email].join("|")).digest("hex");
-      if(notificationSent.has(key))continue;
+      if(noticeAlreadySent(key,s))continue;
       try{
         await mailer.sendMail({to:email,subject:item.subject,text:item.lines.join("\n\n"),html:notificationHtml(item),notificationKey:key});
-        notificationSent.add(key);
+        await rememberNotice(key);
         console.log("[notifications] accepted "+key);
       }catch(e){console.warn("[notifications] send failed "+key);}
       await new Promise(resolve=>setTimeout(resolve,600));
@@ -1988,7 +1996,7 @@ function calculateRoundPot(compKey, round, paidCount) {
 
 // ============ AUTO SETTLEMENT & PAYOUTS (for live) ============
 
-async function settleWeeklyPot(comp, round) {
+async function settleWeeklyPot(comp, round, noticeOptions = {}) {
   const s = await loadStore();
   const eligible = getEligibleManagers(comp);
   const paidCount = eligible.filter(m => isFullyPaidFor(m, comp)).length;
@@ -2123,7 +2131,7 @@ async function settleWeeklyPot(comp, round) {
   writeAtomicCollection('ledger', s.ledger || []);
   await persistStore();
   await logEvent("pot_settled", { comp, round, winners: tiedWinners.map(w => w.managerId), amount: pot.winnerShare });
-  if (!alreadyWin && noticeUclFinal && Number.isInteger(Number(round)) && Number(round)>0) queueCompetitionNotice({kind:"round", key:comp+":"+round, comp, round:Number(round), entryIds:(s.ledger||[]).filter(l=>l.type==="weekly_win" && l.competition===comp && Number(l.round)===Number(round)).map(l=>l.id)});
+  if (!alreadyWin && noticeUclFinal && (comp!=="ucl" || noticeOptions.explicitUclFinalize===true) && Number.isInteger(Number(round)) && Number(round)>0) queueCompetitionNotice({kind:"round", key:comp+":"+round, comp, round:Number(round), entryIds:(s.ledger||[]).filter(l=>l.type==="weekly_win" && l.competition===comp && Number(l.round)===Number(round)).map(l=>l.id)});
 
   return pot.winnerShare;
 }
@@ -4833,13 +4841,13 @@ app.post("/api/admin/force-settle-round", async (req, res) => {
     }
     if (!allowed) return res.status(401).json({ error: "Unauthorized" });
   }
-  const { comp = 'fpl', round } = req.body || {};
+  const { comp = 'fpl', round, announceUclFinalized = false } = req.body || {};
   const s = await loadStore();
   const r = Number(round) || ((s.settings.currentRound && s.settings.currentRound[comp]) || 1) - 1;
   // Trigger settle logic for the round
   try {
     // Simplified: call internal settle if available, else just log
-    await settleWeeklyPot(comp, r); // if function exists in scope
+    await settleWeeklyPot(comp, r, {explicitUclFinalize:comp==="ucl" && announceUclFinalized===true}); // existing settlement, opt-in notification
   } catch(e) {}
   await autoSettleBeefs(r);
   await persistStore();
