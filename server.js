@@ -173,6 +173,7 @@ function queueCompetitionNotice(job) {
     const ids = new Set(job.entryIds || []);
     const entries = s.ledger.filter(l => ids.has(l.id) && Number.isFinite(Number(l.amount)) && Number(l.amount) >= 0 && (!l.at || (Date.parse(l.at)>=cutoff && Date.now()-Date.parse(l.at)<3600000)));
     if (!entries.length || entries.length !== ids.size) return;
+    if(job.kind==="round" && entries.some(l=>!l.at || Date.parse(l.at)<cutoff))return;
     const eligible = comp => s.managers.filter(m=>s.payments.some(p=>p.managerId===m.id && p.competition===comp && p.status==="confirmed"));
     const name = id => s.managers.find(m=>m.id===id)?.displayName || "League manager";
     const totals = new Map();
@@ -2131,7 +2132,7 @@ async function settleWeeklyPot(comp, round, noticeOptions = {}) {
   writeAtomicCollection('ledger', s.ledger || []);
   await persistStore();
   await logEvent("pot_settled", { comp, round, winners: tiedWinners.map(w => w.managerId), amount: pot.winnerShare });
-  if (!alreadyWin && noticeUclFinal && (comp!=="ucl" || noticeOptions.explicitUclFinalize===true) && Number.isInteger(Number(round)) && Number(round)>0) queueCompetitionNotice({kind:"round", key:comp+":"+round, comp, round:Number(round), entryIds:(s.ledger||[]).filter(l=>l.type==="weekly_win" && l.competition===comp && Number(l.round)===Number(round)).map(l=>l.id)});
+  if (((comp==="fpl" && !alreadyWin) || (comp==="ucl" && noticeOptions.explicitUclFinalize===true)) && noticeUclFinal && Number.isInteger(Number(round)) && Number(round)>0) queueCompetitionNotice({kind:"round", key:comp+":"+round, comp, round:Number(round), entryIds:(s.ledger||[]).filter(l=>l.type==="weekly_win" && l.competition===comp && Number(l.round)===Number(round)).map(l=>l.id)});
 
   return pot.winnerShare;
 }
