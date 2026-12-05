@@ -164,10 +164,50 @@ function notificationSnapshot() {
   if (!Array.isArray(s.managers) || s.managers.length < min || !Array.isArray(s.ledger) || !Array.isArray(s.payments) || s.payments.length < minPayments || s.ledger.length < minLedger || !Array.isArray(s.scores) || !s.settings?.seasonName) return null;
   return s;
 }
+// Outgoing-only WhatsApp announcements. Credentials and single allowed group are environment-only.
+function whatsappConfig(env=process.env){
+  if(env.DLEAGUE_WHATSAPP_ENABLED!=="true")return null;
+  const raw=String(env.GREEN_API_URL||"").replace(/\/$/,""),instance=String(env.GREEN_API_INSTANCE_ID||""),token=String(env.GREEN_API_TOKEN||""),group=String(env.GREEN_API_GROUP_ID||""),from=Date.parse(env.DLEAGUE_WHATSAPP_FROM||"");
+  if(!/^https:\/\/(?:\d+\.)?api\.greenapi\.com$/.test(raw)||!/^\d+$/.test(instance)||!token||!/^[\da-zA-Z_-]+$/.test(token)||!/^\d+(?:-\d+)?@g\.us$/.test(group)||!Number.isFinite(from)||Date.now()<from)return null;
+  return {url:raw,instance,token,group,from};
+}
+function whatsappKey(s,key,group){return crypto.createHash("sha256").update([s.settings.seasonName,key,group].join("|")).digest("hex");}
+function whatsappAlreadyHandled(s,key,config){return !!s.settings.whatsappReceipts?.[whatsappKey(s,key,config.group)];}
+let whatsappTail=Promise.resolve();
+function queueWhatsAppNotice(key,title,build,at=null){
+  const config=whatsappConfig();
+  if(DEMO_MODE||!config||(at!==null&&(!Number.isFinite(Date.parse(at))||Date.parse(at)<config.from)))return;
+  whatsappTail=whatsappTail.then(async()=>{
+    const snap=notificationSnapshot();if(!snap||whatsappAlreadyHandled(snap,key,config))return;
+    const lines=await build(snap);if(!Array.isArray(lines)||!lines.length)return;
+    const id=whatsappKey(snap,key,config.group),s=await loadStore();
+    s.settings.whatsappReceipts=s.settings.whatsappReceipts||{};
+    if(s.settings.whatsappReceipts[id])return;
+    // Reserve before sending; on ambiguous failure or process interruption, do not blindly resend.
+    s.settings.whatsappReceipts[id]={key,status:"sending",at:nowISO()};
+    await persistStore();
+    const persisted=notificationSnapshot();
+    if(persisted?.settings?.whatsappReceipts?.[id]?.status!=="sending"){console.warn("[whatsapp] reservation not persisted");return;}
+    let status="unknown",providerId=null;
+    try{
+      const message=["*DLEAGUE CLUBHOUSE MESSENGER*","*"+String(title)+"*",...lines,"— DLeague Clubhouse"].join("\n\n").slice(0,12000);
+      const response=await fetch(config.url+"/waInstance"+config.instance+"/sendMessage/"+config.token,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chatId:config.group,message,linkPreview:true}),signal:AbortSignal.timeout(10000),redirect:"error"});
+      if(response.ok){const data=await response.json();if(typeof data.idMessage==="string"&&data.idMessage){status="accepted";providerId=data.idMessage;}}
+      else if(response.status>=400&&response.status<500)status="rejected";
+    }catch{ /* Never log a request URL or token. Unknown delivery requires manual inspection. */ }
+    const current=await loadStore();
+    current.settings.whatsappReceipts=current.settings.whatsappReceipts||{};
+    current.settings.whatsappReceipts[id]={key,status,providerId,at:nowISO()};
+    await persistStore();
+    console.log("[whatsapp] "+status+" "+key);
+  }).catch(()=>console.warn("[whatsapp] announcement failed before send or receipt"));
+}
 function queueCompetitionNotice(job) {
-  if (DEMO_MODE || !process.env.RESEND_API_KEY || process.env.DLEAGUE_SETTLEMENT_EMAILS !== "true") return;
-  const cutoff = Date.parse(process.env.DLEAGUE_NOTIFICATIONS_FROM || "");
-  if (!Number.isFinite(cutoff) || Date.now() < cutoff) return;
+  const emailCutoff=Date.parse(process.env.DLEAGUE_NOTIFICATIONS_FROM||"");
+  const emailEnabled=!!process.env.RESEND_API_KEY&&process.env.DLEAGUE_SETTLEMENT_EMAILS==="true"&&Number.isFinite(emailCutoff)&&Date.now()>=emailCutoff;
+  const wa=job.kind==="round"?whatsappConfig():null;
+  if(DEMO_MODE||(!emailEnabled&&!wa))return;
+  const cutoff=Math.min(emailEnabled?emailCutoff:Infinity,wa?wa.from:Infinity);
   notificationTail = notificationTail.then(async () => {
     const s = notificationSnapshot();
     if (!s) { console.warn("[notifications] skipped: persistence readiness"); return; }
@@ -182,7 +222,8 @@ function queueCompetitionNotice(job) {
     let audience = s.managers.filter(m=>totals.has(m.id) || (job.audience || []).includes(m.id));
     let scores = [];
     let comp = job.comp || "fpl";
-    if(job.kind==="round"&&eligible(comp).every(m=>noticeAlreadySent("dleague-"+crypto.createHash("sha256").update([s.settings.seasonName,job.kind,job.key,String(m.email||"").trim().toLowerCase()].join("|")).digest("hex"),s)))return;
+    const emailDone=!emailEnabled||eligible(comp).every(m=>noticeAlreadySent("dleague-"+crypto.createHash("sha256").update([s.settings.seasonName,job.kind,job.key,String(m.email||"").trim().toLowerCase()].join("|")).digest("hex"),s));
+    if(job.kind==="round"&&emailDone&&(!wa||whatsappAlreadyHandled(s,"round:"+job.key,wa)))return;
     let label = job.label;
     let h2hResults=new Map(),nextDeadline=null,weeklyExtras=null;
     if (job.kind==="season") {
@@ -245,6 +286,16 @@ function queueCompetitionNotice(job) {
       const award=["season","sponsored","preset"].includes(job.kind)?entries.filter(l=>l.managerId===id).map(l=>l.note||l.type).join(", "):"";
       return name(id)+(club?" ("+club+")":"")+(pts!==undefined?" — "+pts+" pts":"")+(award?" — "+award:"")+" — "+notificationMoney(amount);
     }).join("; ");
+    if(wa&&job.kind==="round"&&entries.every(l=>Date.parse(l.at)>=wa.from)){
+      const lines=["Weekly pot winners: "+result];
+      if(comp==="fpl"){
+        const pairs=new Set();for(const [id,h] of h2hResults){const pair=[name(id),h.name].sort().join("|");if(!pairs.has(pair)){pairs.add(pair);lines.push("H2H: "+name(id)+" "+h.own+"–"+h.other+" "+h.name);}}
+        lines.push(...weeklyExtras.linesFor(null));
+        if(nextDeadline)lines.push("Next deadline — GW"+nextDeadline.id+": "+new Date(nextDeadline.deadline_time).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"}));
+      }
+      lines.push(clubhouseLink());queueWhatsAppNotice("round:"+job.key,label+" — OFFICIAL RESULTS",async()=>lines,entries[0].at);
+    }
+    if(!emailEnabled||entries.some(l=>l.at&&Date.parse(l.at)<emailCutoff))return;
     const seenEmails = new Set();
     // Each email is private; no recipient list exposure or commissioner BCC.
     for (const m of audience) {
@@ -327,6 +378,10 @@ function weeklyResultDetails(s,round){
 }
 function queuePredictionLaunch(pred){
   if(!pred?.id||!pred.round||pred.status!=="open"||entryDeadlinePassed(pred.round,pred.deadlineAt))return;
+  queueWhatsAppNotice("prediction-launch:"+pred.id,"GW"+pred.round+" PREDICTION IS LIVE",async s=>{
+    const p=(s.settings.predictions||[]).find(x=>x.id===pred.id);if(!p||p.status!=="open"||entryDeadlinePassed(p.round,p.deadlineAt))return [];
+    return [p.title,"Prize: "+notificationMoney(p.prize),...(p.replaces?["This replaces the earlier question. Submit a fresh entry."]:[]),p.answerType?"Enter an exact answer.": "Options: "+(p.options||[]).join(" / "),"Closes: "+new Date(p.deadlineAt).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"}),clubhouseLink("/?prediction=1#prediction-week")];
+  });
   queueInformationalNotice({key:"prediction-launch:"+pred.id,build:async s=>{
     const p=(s.settings.predictions||[]).find(x=>x.id===pred.id);
     if(!p||p.status!=="open"||entryDeadlinePassed(p.round,p.deadlineAt))return [];
@@ -338,6 +393,7 @@ function queueParticipantResult(key, audience, title, lines, kind="result"){
   queueInformationalNotice({key,build:async s=>s.managers.filter(m=>audience.includes(m.id)).map(m=>({email:m.email,title,label:kind==="prediction"?"PREDICTION OF THE WEEK":"BEEF RESULT",subject:"DLeague | "+title,lines:["Hello "+m.displayName+",",...lines]}))},true);
 }
 function queueCommunityNotice(key,title,lines,hash=""){
+  if(/^(sponsor|boost|beef-created):/.test(key))queueWhatsAppNotice("community:"+key,title,async()=>[...lines,clubhouseLink(hash)],nowISO());
   queueInformationalNotice({key,build:async s=>s.managers.filter(m=>m.email&&m.communityEmails!==false).map(m=>({email:m.email,title,label:"CLUBHOUSE NEWS",subject:"DLeague | "+title,lines:["Hello "+m.displayName+",",...lines,"Open Clubhouse: "+clubhouseLink(hash)],url:clubhouseLink(hash)}))});
 }
 let adminMailDraining=false;
@@ -422,7 +478,9 @@ function paidNoticeManagers(s,comp){
 function queueFplInformational(events){
   // Weekly results already include H2H and the next deadline. Do not send two additional emails.
   // Retry only recent, post-cutoff settled rounds; original receipt key prevents duplicate mail.
-  const cutoff=Date.parse(process.env.DLEAGUE_NOTIFICATIONS_FROM||"");
+  const emailCutoff=Date.parse(process.env.DLEAGUE_NOTIFICATIONS_FROM||"");
+  const wa=whatsappConfig();
+  const cutoff=Math.min(Number.isFinite(emailCutoff)?emailCutoff:Infinity,wa?wa.from:Infinity);
   const floor=Number(process.env.DLEAGUE_FIRST_FPL_GW||0);
   if(!Number.isFinite(cutoff)||floor<1)return;
   const s=getStore();
@@ -5587,6 +5645,11 @@ app.post("/api/admin/set-service-fees", async (req, res) => {
 });
 
 // ---- Prediction of the Week (admin sets title+prize; managers vote; admin locks + splits winners) ----
+app.get("/api/admin/whatsapp-status",async(req,res)=>{
+  if(!isAdminRequest(req))return res.status(401).json({error:"Unauthorized"});
+  const s=await loadStore();res.json({configured:!!whatsappConfig(),enabled:process.env.DLEAGUE_WHATSAPP_ENABLED==="true",receipts:Object.values(s.settings.whatsappReceipts||{}).map(({key,status,at})=>({key,status,at})).slice(-50)});
+});
+
 app.get("/api/predictions", async (req, res) => {
   const s = await loadStore();
   const viewer = getAuthenticatedManager(req);
