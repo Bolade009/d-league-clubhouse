@@ -356,14 +356,14 @@ function weeklyResultDetails(s,round){
     for(const b of beefs){
       const credits=s.ledger.filter(l=>l.type==="beef_win"&&l.beefId===b.id&&Number(l.round)===round);
       const result=b.status==="settled"?(credits.map(l=>name(l.managerId)+" — "+notificationMoney(l.amount)).join("; ")||b.winner||"Settled; see Clubhouse"):["cancelled","declined"].includes(b.status)?b.status:"Awaiting resolution; no result announced.";
-      const personal=Object.keys(b.paidBy||{}).includes(managerId)?(credits.some(l=>l.managerId===managerId)?" You won.":" You participated."):"";
+      const personal=managerId&&Object.keys(b.paidBy||{}).includes(managerId)?(credits.some(l=>l.managerId===managerId)?" You won.":" You participated."):"";
       lines.push(b.category+" ("+name(b.proposerId)+"): "+result+"."+personal);
     }
     lines.push("PREDICTION RESULTS");
     if(!preds.length)lines.push("No prediction for this gameweek.");
     for(const p of preds){
       if(p.status!=="settled"){lines.push(p.title+" — awaiting resolution.");continue;}
-      const vote=(p.votes||[]).find(v=>v.managerId===managerId);
+      const vote=managerId?(p.votes||[]).find(v=>v.managerId===managerId):null;
       const winners=(p.winners||[]).map(w=>name(w.managerId)+" — "+notificationMoney(w.amount)).join("; ");
       lines.push(p.title+" — "+(p.answer?"Correct answer: "+p.answer+". ":"")+(winners?"Winners: "+winners:"No correct prediction; no prize awarded.")+(vote?" Your entry: "+vote.text+".":""));
     }
