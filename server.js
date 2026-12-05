@@ -322,6 +322,7 @@ function queueCompetitionNotice(job) {
         else lines.push("No completed official H2H pairing recorded for you.");
         lines.push(...weeklyExtras.linesFor(m.id));
         if(nextDeadline)lines.push("Next deadline — GW"+nextDeadline.id+": "+new Date(nextDeadline.deadline_time).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"})+".");
+        lines.push(...upcomingPredictionReminder(s,nextDeadline,m.id));
       }
       if(won) stats.push(["PRIZE CREDITED",notificationMoney(totals.get(m.id))]);
       const subject = won ? "🏆 DLeague | "+label+" — Winner" : "DLeague | "+label+" — Official results";
@@ -375,6 +376,15 @@ function weeklyResultDetails(s,round){
     }
     return lines;
   }};
+}
+// Add a personalized reminder to the existing settlement email, not another send.
+function upcomingPredictionReminder(s,nextDeadline,managerId,now=Date.now()){
+  if(!nextDeadline||!Number.isFinite(Date.parse(nextDeadline.deadline_time))||Date.parse(nextDeadline.deadline_time)<=now)return [];
+  const p=(s.settings.predictions||[]).find(x=>Number(x.round)===Number(nextDeadline.id)&&x.status==="open"&&Date.parse(x.deadlineAt)>now);
+  if(!p)return [];
+  const submitted=(p.votes||[]).some(v=>v.managerId===managerId);
+  const deadline=new Date(Math.min(Date.parse(nextDeadline.deadline_time),Date.parse(p.deadlineAt))).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"});
+  return ["NEXT GAMEWEEK — GW"+p.round+" PREDICTION IS OPEN",p.title,"Prize: "+notificationMoney(p.prize)+". Entries close: "+deadline+".",submitted?"Your prediction is already recorded. No action needed unless you want to update it before the deadline.":"You have not entered yet. Submit your exact answer before the official deadline: "+clubhouseLink("/?prediction=1#prediction-week")];
 }
 function queuePredictionLaunch(pred){
   if(!pred?.id||!pred.round||pred.status!=="open"||entryDeadlinePassed(pred.round,pred.deadlineAt))return;
