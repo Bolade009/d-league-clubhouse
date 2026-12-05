@@ -331,7 +331,7 @@ function queuePredictionLaunch(pred){
     const p=(s.settings.predictions||[]).find(x=>x.id===pred.id);
     if(!p||p.status!=="open"||entryDeadlinePassed(p.round,p.deadlineAt))return [];
     const url=clubhouseLink("/?prediction=1#prediction-week");
-    return paidNoticeManagers(s,"fpl").map(m=>({email:m.email,title:"PREDICTION OF THE WEEK IS LIVE",label:"FPL GAMEWEEK "+p.round,subject:"DLeague | GW"+p.round+" prediction is live",url,lines:["Hello "+m.displayName+",",p.title,"Options: "+(p.options||[]).join(" | "),"Prize: "+notificationMoney(p.prize)+" (shared among correct entries).","Closes: "+new Date(p.deadlineAt).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"}),"Submit your prediction before the official FPL deadline: "+url]}));
+    return paidNoticeManagers(s,"fpl").map(m=>({email:m.email,title:"PREDICTION OF THE WEEK IS LIVE",label:"FPL GAMEWEEK "+p.round,subject:"DLeague | GW"+p.round+" prediction is live",url,lines:["Hello "+m.displayName+",",p.title,p.answerType?"Enter an exact "+(p.answerType==="score"?"score (home–away)":p.answerType==="number"?"number":p.answerType+" name from the searchable list")+".": "Options: "+(p.options||[]).join(" | "),"Prize: "+notificationMoney(p.prize)+" (shared among correct entries).","Closes: "+new Date(p.deadlineAt).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"}),"Submit your prediction before the official FPL deadline: "+url]}));
   }});
 }
 function queueParticipantResult(key, audience, title, lines, kind="result"){
@@ -2865,6 +2865,119 @@ function entryDeadlinePassed(round, savedDeadline) {
   return !Number.isFinite(deadline)||Date.now()>=deadline;
 }
 
+// Open answer bank: frozen question and entity IDs, exact answers only.
+const OPEN_PREDICTION_BANK=[
+ ["player-top","player","Who will be the highest-scoring FPL player?"],
+ ["fixture-score","score","Predict the exact final score"],
+ ["goals-total","number","How many goals will be scored across the gameweek?"],
+ ["defender-top","player","Who will be the highest-scoring FPL defender?"],
+ ["player-max","number","How many FPL points will the highest-scoring player earn?"],
+ ["club-top","club","Which Premier League club will score the most goals?"],
+ ["manager-top","manager","Who will be the highest-scoring DLeague manager?"],
+ ["manager-max","number","Predict the exact winning DLeague gameweek score."],
+ ["clean-sheets","number","How many clean sheets will be recorded across gameweek fixtures?"],
+ ["draws","number","How many Premier League fixtures will end in draws?"],
+ ["keeper-top","player","Who will be the highest-scoring FPL goalkeeper?"],
+ ["double-digits","number","How many FPL players will score 10 or more points?"],
+ ["average-exact","number","Predict the official FPL gameweek average."],
+ ["midfielder-top","player","Who will be the highest-scoring FPL midfielder?"],
+ ["multi-goals","number","How many players will score two or more goals across the gameweek?"],
+ ["player-exact","number","Predict the exact FPL points of"],
+ ["club-goals","number","How many goals will this club score across the gameweek:"],
+ ["forward-top","player","Who will be the highest-scoring FPL forward?"],
+ ["managers-80","number","How many paid DLeague managers will score 80 points or more?"],
+ ["h2h-margin","manager","Which paid DLeague manager will record the biggest official H2H victory?"]
+];
+function predictionEntityChoices(items){
+  const counts=new Map();for(const x of items)counts.set(x.label,(counts.get(x.label)||0)+1);
+  return items.map(x=>({id:String(x.id),label:counts.get(x.label)>1?x.label+" (#"+x.id+")":x.label}));
+}
+async function buildOpenPrediction(s,event){
+  const round=Number(event.id),boot=await safeFetchJSON(FPL_BASE+"/bootstrap-static/");
+  if(!Array.isArray(boot?.elements)||!Array.isArray(boot?.teams))return null;
+  const fixtures=await safeFetchJSON(FPL_BASE+"/fixtures/?event="+round);
+  const teams=boot.teams,players=boot.elements.filter(p=>p.id&&p.web_name&&p.team&&p.element_type);
+  const paid=paidNoticeManagers(s,"fpl");
+  const names=new Map(teams.map(t=>[t.id,t.name]));
+  const recent=getPredictionsList(s).filter(p=>p.round<round).sort((a,b)=>b.round-a.round).slice(0,4).map(p=>p.metric);
+  for(let i=0;i<OPEN_PREDICTION_BANK.length;i++){
+    const [metric,answerType,base]=OPEN_PREDICTION_BANK[(round-1+i)%OPEN_PREDICTION_BANK.length];
+    if(recent.includes(metric))continue;
+    if(metric==="h2h-margin"&&!/^[1-9]\d*$/.test(String(s.settings.leagueIds?.fplH2h||"")))continue;
+    if(["fixture-score","goals-total","club-top","clean-sheets","draws","club-goals"].includes(metric)&&(!Array.isArray(fixtures)||!fixtures.length))continue;
+    if(["manager-top","manager-max","managers-80","h2h-margin"].includes(metric)&&paid.length<2)continue;
+    let title=base,choices=[],target=null;
+    if(answerType==="player"){
+      const pos={"keeper-top":1,"defender-top":2,"midfielder-top":3,"forward-top":4}[metric];
+      choices=predictionEntityChoices(players.filter(p=>!pos||p.element_type===pos).map(p=>({id:p.id,label:p.web_name+" ("+(names.get(p.team)||"Club")+")"})));
+    }else if(answerType==="club")choices=predictionEntityChoices(teams.map(t=>({id:t.id,label:t.name})));
+    else if(answerType==="manager")choices=predictionEntityChoices(paid.map(m=>({id:m.id,label:m.displayName||"Manager"})));
+    if(["player","club","manager"].includes(answerType)&&choices.length<2)continue;
+    if(metric==="fixture-score"){
+      const f=fixtures.slice().sort((a,b)=>Math.abs((a.team_h_difficulty||3)-(a.team_a_difficulty||3))-Math.abs((b.team_h_difficulty||3)-(b.team_a_difficulty||3))||a.id-b.id)[0];
+      target={fixtureId:f.id,home:names.get(f.team_h),away:names.get(f.team_a)};if(!target.home||!target.away)continue;
+      title=base+": "+target.home+" vs "+target.away+".";
+    }
+    if(metric==="player-exact"){
+      const p=players.filter(p=>p.status==="a"&&Number(p.chance_of_playing_next_round??100)>=75).sort((a,b)=>Number(b.selected_by_percent||0)-Number(a.selected_by_percent||0))[0];if(!p)continue;
+      target={playerId:p.id,label:p.web_name+" ("+names.get(p.team)+")"};title=base+" "+target.label+".";
+    }
+    if(metric==="club-goals"){
+      const f=fixtures[0];target={clubId:f.team_h,label:names.get(f.team_h)};if(!target.label)continue;title=base+" "+target.label+"?";
+    }
+    return {id:"auto-fpl-gw-"+round,round,deadlineAt:event.deadline_time,metric,answerType,choices,target,title:"GW"+round+": "+title,prize:5000,options:[],status:"open",votes:[],winners:[],createdAt:nowISO()};
+  }
+  return null;
+}
+function canonicalPredictionAnswer(p,raw){
+  const t=String(raw||"").trim();
+  if(p.answerType==="number")return /^-?\d{1,4}$/.test(t)&&Number(t)>=-100&&Number(t)<=9999?String(Number(t)):null;
+  if(p.answerType==="score"){const m=t.match(/^(\d{1,2})\s*[-:–]\s*(\d{1,2})$/);return m?Number(m[1])+"-"+Number(m[2]):null;}
+  if(p.choices?.length){const found=p.choices.find(x=>x.label.toLowerCase()===t.toLowerCase());return found?.label||null;}
+  return null;
+}
+async function resolveOpenPrediction(p,rows,event,s){
+  const metric=p.metric,number=n=>Number.isFinite(n)?[String(n)]:null;
+  const tied=(data,val)=>{if(!data.length||data.some(x=>!Number.isFinite(val(x))))return null;const max=Math.max(...data.map(val));const ids=new Set(data.filter(x=>val(x)===max).map(x=>String(x.id)));const labels=(p.choices||[]).filter(x=>ids.has(String(x.id))).map(x=>x.label);return labels.length?labels:null;};
+  if(metric==="manager-top")return tied(rows.map(r=>({...r,id:r.managerId})),r=>r.points);
+  if(metric==="manager-max")return number(Math.max(...rows.map(r=>r.points)));
+  if(metric==="managers-80")return number(rows.filter(r=>r.points>=80).length);
+  if(metric==="average-exact")return number(event.average_entry_score);
+  if(metric==="h2h-margin"){
+    const league=String(s.settings.leagueIds?.fplH2h||""),map=new Map(s.managers.filter(m=>m.fpl?.teamId).map(m=>[String(m.fpl.teamId),m.id])),results=[];
+    if(!/^[1-9]\d*$/.test(league))return null;
+    for(let page=1;page<=20;page++){
+      const d=await safeFetchJSON(FPL_BASE+"/leagues-h2h-matches/league/"+league+"/?event="+p.round+"&page="+page);
+      if(!Array.isArray(d?.results)||typeof d.has_next!=="boolean")return null;
+      for(const m of d.results){if(Number(m.event)!==p.round)continue;if(!Number.isFinite(m.entry_1_points)||!Number.isFinite(m.entry_2_points))return null;
+        const delta=m.entry_1_points-m.entry_2_points,id=map.get(String(delta>0?m.entry_1_entry:m.entry_2_entry));if(delta&&id&&(p.choices||[]).some(x=>x.id===String(id)))results.push({id,margin:Math.abs(delta)});
+      }
+      if(!d.has_next)return results.length?tied(results,x=>x.margin):[];
+    }
+    return null;
+  }
+  if(["fixture-score","goals-total","club-top","clean-sheets","draws","club-goals"].includes(metric)){
+    const f=await safeFetchJSON(FPL_BASE+"/fixtures/?event="+p.round);
+    if(!Array.isArray(f)||!f.length||f.some(x=>!x.finished||!Number.isFinite(x.team_h_score)||!Number.isFinite(x.team_a_score)))return null;
+    if(metric==="fixture-score"){const x=f.find(x=>x.id===p.target.fixtureId);return x?[x.team_h_score+"-"+x.team_a_score]:[];}
+    if(metric==="goals-total")return number(f.reduce((n,x)=>n+x.team_h_score+x.team_a_score,0));
+    if(metric==="clean-sheets")return number(f.reduce((n,x)=>n+Number(x.team_h_score===0)+Number(x.team_a_score===0),0));
+    if(metric==="draws")return number(f.filter(x=>x.team_h_score===x.team_a_score).length);
+    const scores=new Map();for(const x of f){scores.set(x.team_h,(scores.get(x.team_h)||0)+x.team_h_score);scores.set(x.team_a,(scores.get(x.team_a)||0)+x.team_a_score);}
+    if(metric==="club-goals")return scores.has(p.target.clubId)?number(scores.get(p.target.clubId)):[];
+    return tied([...scores].map(([id,goals])=>({id,goals})),x=>x.goals);
+  }
+  const live=await safeFetchJSON(FPL_BASE+"/event/"+p.round+"/live/");
+  if(!Array.isArray(live?.elements)||!live.elements.length||live.elements.some(x=>!Number.isFinite(x.stats?.total_points)))return null;
+  const players=live.elements;
+  if(metric==="player-max")return number(Math.max(...players.map(x=>x.stats.total_points)));
+  if(metric==="double-digits")return number(players.filter(x=>x.stats.total_points>=10).length);
+  if(metric==="multi-goals"){if(players.some(x=>!Number.isFinite(x.stats.goals_scored)))return null;return number(players.filter(x=>x.stats.goals_scored>=2).length);}
+  if(metric==="player-exact"){const x=players.find(x=>x.id===p.target.playerId);return x?number(x.stats.total_points):[];}
+  if(p.answerType==="player"){const allowed=new Set(p.choices.map(x=>String(x.id)));const eligible=players.filter(x=>allowed.has(String(x.id)));return tied(eligible,x=>x.stats.total_points);}
+  return null;
+}
+
 async function maintainWeeklyEntries(s, events) {
   let dirty=false;
   for(const b of s.beefs||[]) if(["proposed","accepted"].includes(b.status)&&!b.locked&&b.joinDeadline&&entryDeadlinePassed(b.joinDeadline,b.deadlineAt)){
@@ -2878,11 +2991,8 @@ async function maintainWeeklyEntries(s, events) {
   // Preserve legacy votes and prizes for manual review; do not let an undated poll block future GWs.
   if(next&&!list.some(p=>Number(p.round)===next.id)){
     for(const old of list)if(old.status==="open"&&!old.round){old.status="locked";old.lockedAt=nowISO();old.needsReview=true;dirty=true;}
-    const metric=["top-score","average","above-average"][next.id%3];
-    const options=metric==="top-score"?["Under 70","70–89","90 or more"]:metric==="average"?["Under 45","45–59","60 or more"]:["Less than half","Exactly half","More than half"];
-    const question=metric==="top-score"?"Highest paid DLeague FPL manager score":metric==="average"?"Official FPL gameweek average":"Share of paid DLeague managers scoring strictly above the official FPL average";
-    list.push({id:"auto-fpl-gw-"+next.id,round:next.id,deadlineAt:next.deadline_time,metric,title:"GW"+next.id+": "+question+"?",prize:5000,options,status:"open",votes:[],winners:[],createdAt:nowISO()});
-    dirty=true;
+    const prediction=await buildOpenPrediction(s,next);
+    if(prediction){list.push(prediction);dirty=true;}
   }
   if(dirty)await persistStore();
   for(const p of list)if(p.metric&&p.status==="open")queuePredictionLaunch(p);
@@ -2893,15 +3003,16 @@ async function settleAutomaticPredictions(s,round){
   if(!rows||!event)return;
   for(const pred of getPredictionsList(s).filter(p=>p.metric&&Number(p.round)===round&&p.status!=="settled")){
     const avg=event.average_entry_score;
-    let answer;
-    if(pred.metric==="top-score"){const max=Math.max(...rows.map(r=>r.points));answer=max<70?"Under 70":max<90?"70–89":"90 or more";}
+    let answer,answers;
+    if(pred.answerType){answers=await resolveOpenPrediction(pred,rows,event,s);if(answers===null)continue;answer=answers.length?answers.join(" / "):"Void — no verifiable winning answer";}
+    else if(pred.metric==="top-score"){const max=Math.max(...rows.map(r=>r.points));answer=max<70?"Under 70":max<90?"70–89":"90 or more";}
     else if(!Number.isFinite(avg))continue;
     else if(pred.metric==="average")answer=avg<45?"Under 45":avg<60?"45–59":"60 or more";
     else if(pred.metric==="above-average"){const n=rows.filter(r=>r.points>avg).length;answer=n*2<rows.length?"Less than half":n*2===rows.length?"Exactly half":"More than half";}
     else continue;
     const audience=[...new Set((pred.votes||[]).map(v=>v.managerId))];
     const eligible=new Set(rows.map(r=>r.managerId));
-    const winners=[...new Set((pred.votes||[]).filter(v=>eligible.has(v.managerId)&&v.text===answer&&Date.parse(v.at)<Date.parse(pred.deadlineAt)).map(v=>v.managerId))].sort();
+    const winners=[...new Set((pred.votes||[]).filter(v=>eligible.has(v.managerId)&&(answers?answers.includes(v.text):v.text===answer)&&Date.parse(v.at)<Date.parse(pred.deadlineAt)).map(v=>v.managerId))].sort();
     if((s.ledger||[]).some(l=>l.predictionId===pred.id)){console.warn("[PREDICTION] ledger already exists "+pred.id);continue;}
     const prize=Math.max(0,Math.floor(Number(pred.prize)||0));
     pred.winners=winners.map((id,i)=>{
@@ -2909,7 +3020,7 @@ async function settleAutomaticPredictions(s,round){
       s.ledger.push({id:generateId("ldg"),type:"prediction_win",managerId:id,competition:"fpl",round,predictionId:pred.id,amount,note:"Prediction of the Week: "+pred.title,at:nowISO()});
       return {managerId:id,displayName:s.managers.find(m=>m.id===id)?.displayName||id,amount};
     });
-    pred.status="settled";pred.settledAt=nowISO();pred.noWinner=!winners.length;pred.answer=answer;
+    pred.status="settled";pred.settledAt=nowISO();pred.noWinner=!winners.length;pred.answer=answer;pred.voided=Array.isArray(answers)&&!answers.length;
     await persistStore();
     // Round-linked results are included in the single consolidated GW email.
     await queueAdminBackup("prediction-"+pred.id);
@@ -5532,6 +5643,7 @@ app.post("/api/predictions/:id/vote", async (req, res) => {
   if(pred.round&&entryDeadlinePassed(pred.round,pred.deadlineAt))return res.status(400).json({error:"Official FPL deadline has passed."});
   if(pred.metric&&!isFullyPaidFor(mgr,"fpl"))return res.status(403).json({error:"Paid FPL membership required."});
   if (pred.status !== "open") return res.status(400).json({ error: "Predictions are locked. No more entries." });
+  if(pred.answerType){const canonical=canonicalPredictionAnswer(pred,text);if(canonical===null)return res.status(400).json({error:"Enter a valid exact answer from the eligible pool."});text=canonical;}
   const opts = parsePredictionOptions(pred.options);
   if (opts.length) {
     const match = opts.find(o => o.toLowerCase() === text.toLowerCase());
