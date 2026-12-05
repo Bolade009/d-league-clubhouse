@@ -950,7 +950,7 @@ function renderActiveBeefs() {
     if (standingsData && standingsData.all) standingsData.all.forEach(m => { nameMap[m.id] = m.displayName; });
     const currentGW = (standingsData && standingsData.currentRound && standingsData.currentRound.fpl) || 1;
     const joinGW = b.joinDeadline || currentGW;
-    const displayGW = Math.max(joinGW, currentGW); // show next after concluded
+    const displayGW = joinGW; // the contest belongs to its actual target GW
     let pendingHtml = '';
     if ((isParticipant || isAdmin) && b.joinRequests && b.joinRequests.length > 0) {
       const reqs = b.joinRequests.map(rid => {
@@ -972,8 +972,8 @@ function renderActiveBeefs() {
         <div class="text-xs">Status: <span class="${statusClass} font-semibold">${b.status || 'proposed'}</span>${b.locked ? ` <span class="text-red-400">(LOCKED for GW${displayGW})</span>` : ''}</div>
         <div class="mt-2 flex flex-wrap gap-1 text-[10px]">
           <button onclick="showWhatsAppShare(decodeURIComponent('${safeShare}'), 'Share beef'); event.stopImmediatePropagation();" class="px-2 py-0.5 bg-[#ffaa00] text-black rounded">📲 Share WA + Link</button>
-          ${!b.locked && b.status === 'proposed' ? `<button onclick="respondToBeefLink('${b.id}', 'accept')" class="px-2 py-0.5 bg-[#00ff85] text-black rounded">Accept</button>` : ''}
-          ${!b.locked && b.status === 'accepted' && !isParticipant ? `<button onclick="requestToJoinBeef('${b.id}')" class="px-2 py-0.5 bg-[#00ff85] text-black rounded">Request to Join</button>` : ''}
+          ${!b.locked && b.status === 'proposed' && isParticipant ? `<button onclick="respondToBeefLink('${b.id}', 'accept')" class="px-2 py-0.5 bg-[#00ff85] text-black rounded">Accept</button>` : ''}
+          ${!b.locked && ['proposed','accepted'].includes(b.status) && !isParticipant ? `<button onclick="requestToJoinBeef('${b.id}', ${b.stake})" class="px-2 py-0.5 bg-[#00ff85] text-black rounded">JOIN &amp; PAY</button>` : ''}
           ${showPayStake ? `<button onclick="payBeefStake('${b.id}', ${b.stake}); event.stopImmediatePropagation();" class="px-2 py-0.5 bg-[#00ff85] text-black rounded">PAY ₦${b.stake} STAKE</button>` : ''}
           ${currentManager && currentManager.email && currentManager.email.toLowerCase() === 'bolade.oladejo@gmail.com' ? `<button onclick="adminCancelBeef('${b.id}')" class="px-2 py-0.5 bg-red-700 text-white rounded">${b.status === 'settled' ? 'UNDO SETTLEMENT (restore pot)' : 'CANCEL (admin)'}</button>` : ''}
           ${currentManager && currentManager.email && currentManager.email.toLowerCase() === 'bolade.oladejo@gmail.com' && !b.locked ? `<button onclick="adminLockBeef('${b.id}')" class="px-2 py-0.5 bg-orange-600 text-white rounded">LOCK (admin)</button>` : ''}
@@ -3064,18 +3064,14 @@ async function respondToJoin(beefId, requesterId, approve) {
   }
 }
 
-async function requestToJoinBeef(beefId) {
+async function requestToJoinBeef(beefId, stake) {
   if (!beefId || !currentManager) return;
   try {
-    await fetchJSON('/api/beef/request-join', {
-      method: 'POST',
-      body: JSON.stringify({ beefId })
-    });
-    alert('Join request sent to current participants. They will decide.');
-    await loadAllData();
-  } catch (e) {
-    alert(e.message || 'Could not request to join yet.');
-  }
+    await fetchJSON('/api/beef/request-join', {method:'POST',body:JSON.stringify({beefId})});
+    if(!stake){const data=await fetchJSON('/api/beefs');stake=data.beefs?.find(b=>b.id===beefId)?.stake;}
+    if(stake)payBeefStake(beefId,stake);
+    else await loadAllData();
+  }catch(e){alert(e.message||'Could not join the challenge.');}
 }
 
 // old challenge accept/decline/show removed (challenges no longer used; beefs use dedicated flows)
@@ -4876,7 +4872,7 @@ function showBeefModal() {
     try {
       const resp = await fetchJSON('/api/beef/propose', {
         method: 'POST',
-        body: JSON.stringify({ opponentIds: selectedIds, category: catId, stake, paidFromWallet: paid, joinDeadline: (standingsData && standingsData.currentRound && standingsData.currentRound.fpl) || null })
+        body: JSON.stringify({ opponentIds: selectedIds, category: catId, stake, paidFromWallet: paid })
       });
       if (resp && resp.beef && resp.beef.id) mainBeefId = resp.beef.id;
     } catch (e) {
@@ -4920,41 +4916,26 @@ function showPendingBeefsBanner() {
 }
 
 function handleBeefDeepLink() {
-  const params = new URLSearchParams(window.location.search);
-  const beefId = params.get('beef');
-  if (!beefId || !currentManager) return;
-
-  fetchJSON('/api/beefs').then(d => {
-    const beefs = (d && d.beefs) || [];
-    const beef = beefs.find(b => b.id === beefId);
-    if (!beef || beef.status !== 'proposed') return;
-
-    const isOpponent = (beef.opponentIds || []).includes(currentManager.id);
-    if (!isOpponent) return;
-
-    // Clean URL so it doesn't re-trigger
-    history.replaceState(null, '', location.pathname);
-
-    const modal = $('modal');
-    const c = $('modal-content');
-    c.innerHTML = `
-      <div class="space-y-4">
-        <div>
-          <div class="font-bold text-xl">Beef Challenge</div>
-          <div class="text-sm mt-1">${beef.proposerName} challenged you to <strong>"${beef.category}"</strong> for ₦${beef.stake}.</div>
-        </div>
-        <div class="flex gap-3">
-          <button onclick="respondToBeefLink('${beef.id}', 'accept')" class="flex-1 py-3 bg-[#00ff85] text-black font-bold rounded-2xl">ACCEPT</button>
-          <button onclick="respondToBeefLink('${beef.id}', 'decline')" class="flex-1 py-3 bg-red-600 text-white font-bold rounded-2xl">DECLINE</button>
-        </div>
-        <div class="text-center">
-          <button onclick="closeModal()" class="text-xs text-[#888]">Maybe later</button>
-        </div>
-      </div>
-    `;
-    modal.classList.remove('hidden');
-    modal.classList.add('flex');
-  }).catch(() => {});
+  const params=new URLSearchParams(window.location.search),beefId=params.get('beef');
+  if(!beefId||!currentManager)return;
+  // Remove once so a dashboard refresh doesn't open duplicate dialogs.
+  params.delete('beef');
+  history.replaceState(null,'',location.pathname+(params.size?'?'+params.toString():'')+location.hash);
+  fetchJSON('/api/beefs').then(d=>{
+    const beef=(d?.beefs||[]).find(b=>b.id===beefId);
+    if(!beef||beef.locked||!['proposed','accepted'].includes(beef.status)){
+      alert('This beef is closed or unavailable.');return;
+    }
+    const ids=[beef.proposerId,...(beef.opponentIds||[]),...(beef.participants||[])];
+    const member=ids.includes(currentManager.id);
+    const paid=(beef.paidDetails||[]).some(p=>p.managerId===currentManager.id);
+    if(paid){alert('You have already paid for this beef.');return;}
+    if(!confirm(beef.proposerName+' — '+beef.category+' | GW'+beef.joinDeadline+' | Stake ₦'+beef.stake+'. Continue to join and pay?'))return;
+    if(!member)requestToJoinBeef(beef.id,beef.stake);
+    else if(beef.status==='proposed'&&beef.proposerId!==currentManager.id){
+      fetchJSON('/api/beef/accept',{method:'POST',body:JSON.stringify({beefId:beef.id})}).then(()=>payBeefStake(beef.id,beef.stake)).catch(e=>alert(e.message));
+    }else payBeefStake(beef.id,beef.stake);
+  }).catch(e=>alert(e.message||'Could not load challenge.'));
 }
 
 async function respondToBeefLink(beefId, action) {
