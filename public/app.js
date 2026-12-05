@@ -1871,8 +1871,9 @@ function pastPredictionsHtml() {
     let result = 'Open.';
     if (settled && winners.length) result = 'Winners: ' + winners.map(w => escPred(w.displayName || 'Manager')).join(', ');
     else if (settled) result = 'No winner. Prize not paid out.';
+    else if (p.status === 'superseded') result = 'Replaced before deadline — entries archived, no payout.';
     else if (p.status === 'locked') result = 'Locked. Waiting to be settled.';
-    const reveal = settled || p.status === 'locked';
+    const reveal = settled || p.status === 'locked' || p.status === 'superseded';
     const picks = reveal
       ? votes.filter(v => v && v.text).map(v => `<div class="text-xs text-[#ccc] py-0.5">${escPred(v.displayName || 'Manager')} — ${escPred(v.text)}</div>`).join('')
       : '';
@@ -1939,7 +1940,9 @@ function renderPredictionWeek() {
         <span class="text-[#ccc]">${detail}</span></div>
     </div>`;
   }).join('') || `<div class="text-xs text-[#666]">No predictions in yet.</div>`;
-  const optionPick = options.length
+  const fieldClass="w-full p-3 bg-[#090e0c] border border-[#28694b] rounded-xl text-lg text-white";
+  const openAnswer = pred.answerType==="score" ? `<div class="grid grid-cols-[1fr_auto_1fr] items-center gap-3"><label class="text-xs text-[#aaa]">${escPred(pred.target?.home||"Home")}<input id="pred-score-home" type="number" min="0" max="99" inputmode="numeric" class="${fieldClass}" value="${escPred(myVote?.text?.split("-")[0]||"")}"></label><span class="font-black text-xl text-[#00ff85]">:</span><label class="text-xs text-[#aaa]">${escPred(pred.target?.away||"Away")}<input id="pred-score-away" type="number" min="0" max="99" inputmode="numeric" class="${fieldClass}" value="${escPred(myVote?.text?.split("-")[1]||"")}"></label></div>` : pred.answerType==="number" ? `<input id="pred-vote-text" type="number" min="-100" max="9999" step="1" inputmode="numeric" class="${fieldClass}" placeholder="Enter your exact number" value="${escPred(myVote?.text||"")}">` : pred.choices?.length ? `<input id="pred-vote-text" list="pred-entities" autocomplete="off" class="${fieldClass}" placeholder="Search and select a name" value="${escPred(myVote?.text||"")}"><datalist id="pred-entities">${pred.choices.map(x=>`<option value="${escPred(x.label)}"></option>`).join("")}</datalist><p class="text-xs text-[#aaa] mt-2">Choose an eligible name from the search list.</p>` : null;
+  const optionPick = openAnswer || (options.length
     ? `<div class="space-y-1.5">${options.map(opt => {
         const sel = myVote && myVote.text === opt;
         return `<label class="flex items-center gap-2 p-2 bg-[#111] border border-[#333] rounded-xl text-sm cursor-pointer">
@@ -1947,18 +1950,21 @@ function renderPredictionWeek() {
           <span>${escPred(opt)}</span>
         </label>`;
       }).join('')}</div>`
-    : `<textarea id="pred-vote-text" rows="2" maxlength="280" placeholder="Your prediction (open-ended)…" class="w-full p-2 bg-[#111] border border-[#333] rounded-xl text-sm">${escPred(myVote ? myVote.text : '')}</textarea>`;
+    : `<textarea id="pred-vote-text" rows="2" maxlength="280" placeholder="Your prediction (open-ended)…" class="w-full p-2 bg-[#111] border border-[#333] rounded-xl text-sm">${escPred(myVote ? myVote.text : '')}</textarea>`);
   const winnersLine = settled && pred.winners && pred.winners.length
     ? `<div class="mt-2 text-sm text-[#00ff85]">Winners: ${pred.winners.map(w => `${escPred(w.displayName)} (₦${(w.amount||0).toLocaleString()})`).join(' · ')}</div>`
     : (settled ? `<div class="mt-2 text-sm text-[#888]">Settled — no winner. Prize not paid out.</div>` : '');
   el.innerHTML = `
-    <div class="p-5 bg-[#0a1a12] border-2 border-[#00ff85] rounded-3xl">
+    <div class="p-5 border-2 border-[#00ff85] rounded-3xl" style="background:radial-gradient(ellipse at top right,#164c32 0%,#0a1a12 45%,#090e0c 100%);box-shadow:0 8px 30px #00ff8512">
       <div class="flex flex-wrap items-baseline justify-between gap-2">
         <div class="font-black text-xl text-[#00ff85] tracking-[-0.5px]">PREDICTION OF THE WEEK</div>
         <div class="text-[10px] px-2 py-0.5 rounded font-mono ${open ? 'bg-[#003322] text-[#00ff85]' : (locked ? 'bg-[#332200] text-[#ffaa00]' : 'bg-[#222] text-[#888]')}">${statusLabel}</div>
       </div>
-      <div class="text-lg font-bold mt-2">${escPred(pred.title)}</div>
-      <div class="text-sm text-[#aaa] mt-0.5">Prize: <span class="text-[#00ff85] font-black">₦${(pred.prize||0).toLocaleString()}</span> · ${votes.length} prediction${votes.length===1?'':'s'}
+      <div class="mt-4 grid grid-cols-2 gap-3"><div class="rounded-2xl p-3 bg-[#09150e] border border-[#28694b]"><div class="text-[10px] tracking-widest text-[#aaa]">PRIZE POT</div><div class="text-3xl font-black text-[#00ff85]">₦${(pred.prize||0).toLocaleString()}</div></div><div class="rounded-2xl p-3 bg-[#09150e] border border-[#28694b]"><div class="text-[10px] tracking-widest text-[#aaa]">${open?"ENTRY DEADLINE":"ENTRIES"}</div><div class="text-sm font-bold mt-1">${open&&pred.deadlineAt?escPred(new Date(pred.deadlineAt).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"})):votes.length}</div></div></div>
+      <div class="text-xs text-[#ffaa00] mt-4 tracking-widest font-bold">${pred.answerType?"EXACT ANSWER CHALLENGE":"WEEKLY CHALLENGE"}</div>
+      <div class="text-xl font-black mt-1">${escPred(pred.title)}</div>
+      ${settled&&pred.answer?`<div class="mt-3 p-3 rounded-xl border border-[#28694b] text-[#00ff85] font-bold">${escPred(pred.answer)}</div>`:""}
+      <div class="text-sm text-[#aaa] mt-2">${votes.length} prediction${votes.length===1?'':'s'}
         <button onclick="showSponsorModal()" class="ml-2 text-[10px] underline text-[#ffaa00]">Sponsor this prize</button>
       </div>
       ${winnersLine}
@@ -1966,7 +1972,7 @@ function renderPredictionWeek() {
         <div class="mt-3">
           ${optionPick}
           <button onclick="submitPredictionVote('${escPred(pred.id)}')" class="mt-2 px-5 py-2 bg-[#00ff85] text-black font-bold rounded-2xl text-sm">${myVote ? 'UPDATE MY PREDICTION' : 'SUBMIT PREDICTION'}</button>
-          <div class="text-[10px] text-[#666] mt-1">${options.length ? 'Pick one option. ' : ''}Blind pool: others only see that you entered. All predictions are revealed when the commissioner locks.</div>
+          <div class="text-[10px] text-[#666] mt-1">${options.length ? 'Pick one option. ' : ''}Blind pool: others only see that you entered. All predictions are revealed at the official deadline. Exact correct answers share the prize.</div>
         </div>
       ` : ''}
       <div class="mt-3 max-h-48 overflow-auto">${voteRows}</div>
@@ -1977,6 +1983,7 @@ function renderPredictionWeek() {
         <div class="mt-3 flex flex-wrap gap-2">
           <button onclick="adminSetPrediction()" class="px-3 py-1 bg-[#222] rounded-xl text-xs">EDIT TITLE / PRIZE</button>
           ${open ? `<button onclick="adminLockPrediction('${escPred(pred.id)}', true)" class="px-3 py-1 bg-[#ffaa00] text-black font-bold rounded-xl text-xs">LOCK ENTRIES</button>` : ''}
+          ${locked && pred.metric && !pred.answerType && pred.round && Date.parse(pred.deadlineAt)>Date.now() ? `<button onclick="adminReplacePrediction('${escPred(pred.id)}')" class="px-4 py-2 bg-[#ffaa00] text-black font-bold rounded-xl text-xs">REPLACE WITH OPEN-ENDED PREDICTION</button>` : ''}
           ${locked ? `<button onclick="adminLockPrediction('${escPred(pred.id)}', false)" class="px-3 py-1 bg-[#222] rounded-xl text-xs">REOPEN</button>` : ''}
           ${locked && !settled ? `<button onclick="adminSettlePrediction('${escPred(pred.id)}')" class="px-3 py-1 bg-[#00ff85] text-black font-bold rounded-xl text-xs">SETTLE (ticked winners, or none)</button>` : ''}
         </div>
@@ -2020,6 +2027,7 @@ function sharePredictionCard() {
   if (!pred) return alert('No live prediction to share yet.');
   const prize = Number(pred.prize || 0);
   const revealed = pred.status === 'locked' || pred.status === 'settled';
+  const deadline=pred.deadlineAt?new Date(pred.deadlineAt).toLocaleString('en-GB',{timeZone:'Africa/Lagos',timeZoneName:'short'}):'See Clubhouse';
   const status = pred.status === 'open' ? 'OPEN • BLIND POOL' : (pred.status === 'locked' ? 'LOCKED • REVEALED' : 'SETTLED');
   const link = predictionShareUrl(pred);
   const pickLines = revealed
@@ -2027,7 +2035,7 @@ function sharePredictionCard() {
     : [];
   const waText = revealed
     ? `D LEAGUE CLUBHOUSE\n\nPREDICTION OF THE WEEK — LOCKED\n\n${pred.title}\n\nPrize: ₦${prize.toLocaleString()}\n\nTHE PICKS:\n${pickLines.length ? pickLines.join('\n') : '(no entries)'}\n\nSee them in the Clubhouse:\n${link}`
-    : `D LEAGUE CLUBHOUSE\n\nPREDICTION OF THE WEEK\n\n${pred.title}\n\nPrize: ₦${prize.toLocaleString()}\n${status}\n\nBlind pool — drop your answer in the Clubhouse (hidden until lock).\n\nEnter here:\n${link}`;
+    : `D LEAGUE CLUBHOUSE\n\nPREDICTION OF THE WEEK\n\n${pred.title}\n\nPrize: ₦${prize.toLocaleString()}\n${status}\nCloses: ${deadline}\n\nBlind pool — drop your answer in the Clubhouse (hidden until lock).\n\nEnter here:\n${link}`;
 
   const W = 1080;
   const measure = document.createElement('canvas').getContext('2d');
@@ -2122,7 +2130,8 @@ function sharePredictionCard() {
       });
     }
   } else {
-    ctx.fillText('Blind pool. Your pick stays hidden until lock.', 90, H - 200);
+    ctx.fillText('Closes: '+deadline, 90, H - 230);
+    ctx.fillText('Blind pool. Your pick stays hidden until lock.', 90, H - 190);
     ctx.fillStyle = '#00ff85';
     ctx.font = 'bold 26px sans-serif';
     ctx.fillText('Open the link → login → drop your prediction', 90, H - 150);
@@ -2186,7 +2195,8 @@ function handlePredictionDeepLink() {
 async function submitPredictionVote(id) {
   const ta = $('pred-vote-text');
   const picked = document.querySelector('input[name="pred-opt"]:checked');
-  const text = picked ? picked.value.trim() : (ta ? ta.value.trim() : '');
+  const h=$('pred-score-home'),a=$('pred-score-away');
+  const text = h&&a ? (h.value!==''&&a.value!==''?h.value+'-'+a.value:'') : picked ? picked.value.trim() : (ta ? ta.value.trim() : '');
   if (!text) return alert(picked || document.querySelector('input[name="pred-opt"]') ? 'Pick an option first.' : 'Write your prediction first.');
   try {
     await fetchJSON(`/api/predictions/${id}/vote`, { method: 'POST', body: JSON.stringify({ text }) });
@@ -2267,6 +2277,14 @@ async function adminSetPrediction() {
   };
 }
 
+async function adminReplacePrediction(id) {
+  if(!confirm("Replace this locked question? Existing entries will be archived, not carried over. A fresh prediction and launch email will be created for the same gameweek."))return;
+  try {
+    const res=await fetchJSON('/api/admin/prediction/'+encodeURIComponent(id)+'/replace',{method:'POST',body:JSON.stringify({})});
+    alert(res.message||'Replacement published.');
+    await loadStandings();renderPredictionWeek();
+  }catch(e){alert(e.message||'Replacement failed.');}
+}
 async function adminLockPrediction(id, lock) {
   try {
     const res = await fetchJSON(`/api/admin/prediction/${id}/${lock ? 'lock' : 'unlock'}`, { method: 'POST', body: JSON.stringify({}) });
