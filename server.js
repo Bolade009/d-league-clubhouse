@@ -42,10 +42,11 @@ let mailer = null;
 if (process.env.RESEND_API_KEY && process.env.RESEND_FROM_EMAIL) {
   const resendFrom = process.env.RESEND_FROM_EMAIL;
   mailer = {
-    async sendMail({ to, bcc, subject, text, html, notificationKey }) {
+    async sendMail({ to, bcc, subject, text, html, notificationKey, attachments }) {
       const recipients = Array.isArray(to) ? to : [to];
       const payload = { from: resendFrom, to: recipients, subject, text };
       if (html) payload.html = html;
+      if(attachments?.length)payload.attachments=attachments.map(a=>({filename:a.filename,content:Buffer.isBuffer(a.content)?a.content.toString("base64"):a.content}));
       if (process.env.RESEND_REPLY_TO) payload.reply_to = process.env.RESEND_REPLY_TO;
       if (!payload.html && process.env.DLEAGUE_BRANDED_EMAIL === "true") {
         try { payload.html = notificationHtml({ title: subject, lines: String(text || "").split("\n") }); } catch(e) { /* Existing plain-text delivery remains available. */ }
@@ -140,11 +141,11 @@ async function rememberNotice(key) {
   await persistStore();
 }
 let notificationTail = Promise.resolve();
-function notificationHtml({title, label = "OFFICIAL CLUBHOUSE COMMUNICATION", lines = [], stats = [], winner = false, competition = "fpl"}) {
+function notificationHtml({title, label = "OFFICIAL CLUBHOUSE COMMUNICATION", lines = [], stats = [], winner = false, competition = "fpl", url:link}) {
   const esc = value => String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
   const accent = competition === "ucl" ? "#C8D9FF" : "#E8BE64";
   const bg = competition === "ucl" ? "#0B1742" : "#0A101C";
-  const url = process.env.RENDER_EXTERNAL_URL || "https://d-league-clubhouse.onrender.com";
+  const url = link || process.env.RENDER_EXTERNAL_URL || "https://d-league-clubhouse.onrender.com";
   const statHtml = stats.map(([name,value]) => '<td style="padding:12px;background:#18243A;color:white;border:3px solid '+bg+'"><span style="font-size:12px;color:#B6C3D5">'+esc(name)+'</span><br><strong style="font-size:22px;color:'+accent+'">'+esc(value)+'</strong></td>').join("");
   return '<!doctype html><html><body style="margin:0;background:#eef1f5;font-family:Arial,sans-serif"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:20px 8px"><table role="presentation" width="100%" style="max-width:580px;background:'+bg+';color:white;border-radius:12px"><tr><td style="padding:26px"><div style="font-weight:bold;font-size:22px">D LEAGUE <span style="color:'+accent+';font-size:12px">CLUBHOUSE</span></div><hr style="border:0;border-top:1px solid #35415B;margin:22px 0"><div style="color:'+accent+';font-size:12px;letter-spacing:2px;text-align:center">'+esc(label)+'</div>'+(winner?'<div style="font-size:68px;text-align:center;padding:12px">&#127942;</div>':'')+'<h1 style="font-size:27px;text-align:center;line-height:1.2">'+esc(title)+'</h1><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>'+statHtml+'</tr></table>'+lines.map(line=>line?'<p style="color:#DCE4F1;font-size:15px;line-height:1.6">'+esc(line)+'</p>':'').join("")+'<p style="text-align:center;margin:28px 0"><a href="'+esc(url)+'" style="background:'+accent+';color:#101827;font-weight:bold;text-decoration:none;display:inline-block;padding:14px 24px;border-radius:5px">OPEN CLUBHOUSE</a></p><hr style="border:0;border-top:1px solid #35415B"><p style="text-align:center;font-size:12px;color:#AAB7CC">D League Clubhouse | Official competition communication</p></td></tr></table></td></tr></table></body></html>';
 }
@@ -171,7 +172,7 @@ function queueCompetitionNotice(job) {
     const s = notificationSnapshot();
     if (!s) { console.warn("[notifications] skipped: persistence readiness"); return; }
     const ids = new Set(job.entryIds || []);
-    const entries = s.ledger.filter(l => ids.has(l.id) && Number.isFinite(Number(l.amount)) && Number(l.amount) >= 0 && (!l.at || (Date.parse(l.at)>=cutoff && Date.now()-Date.parse(l.at)<3600000)));
+    const entries = s.ledger.filter(l => ids.has(l.id) && Number.isFinite(Number(l.amount)) && Number(l.amount) >= 0 && (!l.at || (Date.parse(l.at)>=cutoff && Date.now()-Date.parse(l.at)<(job.kind==="round"?72*3600000:3600000))));
     if (!entries.length || entries.length !== ids.size) return;
     if(job.kind==="round" && entries.some(l=>!l.at || Date.parse(l.at)<cutoff))return;
     const eligible = comp => s.managers.filter(m=>s.payments.some(p=>p.managerId===m.id && p.competition===comp && p.status==="confirmed"));
@@ -181,7 +182,9 @@ function queueCompetitionNotice(job) {
     let audience = s.managers.filter(m=>totals.has(m.id) || (job.audience || []).includes(m.id));
     let scores = [];
     let comp = job.comp || "fpl";
+    if(job.kind==="round"&&eligible(comp).every(m=>noticeAlreadySent("dleague-"+crypto.createHash("sha256").update([s.settings.seasonName,job.kind,job.key,String(m.email||"").trim().toLowerCase()].join("|")).digest("hex"),s)))return;
     let label = job.label;
+    let h2hResults=new Map(),nextDeadline=null;
     if (job.kind==="season") {
       if(comp==="fpl") {
         const official=await safeFetchJSON(FPL_BASE+"/bootstrap-static/");
@@ -202,6 +205,24 @@ function queueCompetitionNotice(job) {
       if (comp === "fpl") {
         const official = await safeFetchJSON(FPL_BASE + "/bootstrap-static/");
         if (!official?.events?.some(e=>e.id===job.round && e.finished)) return;
+        nextDeadline=official.events.filter(e=>e.id>job.round&&Date.parse(e.deadline_time)>Date.now()).sort((a,b)=>a.id-b.id)[0]||null;
+        const league=String(s.settings.leagueIds?.fplH2h||"");
+        if(/^[1-9]\\d*$/.test(league)){
+          const map=new Map(eligible("fpl").filter(m=>m.fpl?.teamId).map(m=>[String(m.fpl.teamId),m]));
+          let complete=false;
+          for(let page=1;page<=20;page++){
+            const data=await safeFetchJSON(FPL_BASE+"/leagues-h2h-matches/league/"+league+"/?event="+job.round+"&page="+page);
+            if(!data||!Array.isArray(data.results)||typeof data.has_next!=="boolean")break;
+            for(const match of data.results){
+              if(Number(match.event)!==job.round||!Number.isFinite(match.entry_1_points)||!Number.isFinite(match.entry_2_points))continue;
+              const a=map.get(String(match.entry_1_entry)),b=map.get(String(match.entry_2_entry));
+              if(a)h2hResults.set(a.id,{name:b?.displayName||match.entry_2_name||"Opponent",own:match.entry_1_points,other:match.entry_2_points});
+              if(b)h2hResults.set(b.id,{name:a?.displayName||match.entry_1_name||"Opponent",own:match.entry_2_points,other:match.entry_1_points});
+            }
+            if(!data.has_next){complete=true;break;}
+          }
+          if(!complete){console.warn("[notifications] H2H not ready, defer combined GW email");return;}
+        }
       }
       const byId = new Map();
       for (const m of audience) {
@@ -242,6 +263,12 @@ function queueCompetitionNotice(job) {
         const club = comp==="ucl" ? m.uclClubName || m.ucl?.clubName : m.fplClubName || m.fpl?.clubName;
         if (club) lines.splice(1,0,"Club: "+club);
       }
+      if(job.kind==="round"&&comp==="fpl"){
+        const h=h2hResults.get(m.id);
+        if(h)lines.push("Official H2H: "+(h.own>h.other?"WIN":h.own<h.other?"LOSS":"DRAW")+" against "+h.name+" ("+h.own+"–"+h.other+").");
+        else lines.push("No completed official H2H pairing recorded for you.");
+        if(nextDeadline)lines.push("Next deadline — GW"+nextDeadline.id+": "+new Date(nextDeadline.deadline_time).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"})+".");
+      }
       if(won) stats.push(["PRIZE CREDITED",notificationMoney(totals.get(m.id))]);
       const subject = won ? "🏆 DLeague | "+label+" — Winner" : "DLeague | "+label+" — Official results";
       try {
@@ -261,12 +288,62 @@ function queueNewLedgerNotice(s, before, job, allowedTypes) {
   } catch(e) { console.warn("[notifications] enqueue skipped"); }
 }
 function notificationLedgerIds(s) { return new Set((s.ledger||[]).map(l=>l.id)); }
+function clubhouseLink(hash=""){return (process.env.RENDER_EXTERNAL_URL||"https://d-league-clubhouse.onrender.com").replace(/\/$/,"")+(hash||"");}
+function queueParticipantResult(key, audience, title, lines, kind="result"){
+  queueInformationalNotice({key,build:async s=>s.managers.filter(m=>audience.includes(m.id)).map(m=>({email:m.email,title,label:kind==="prediction"?"PREDICTION OF THE WEEK":"BEEF RESULT",subject:"DLeague | "+title,lines:["Hello "+m.displayName+",",...lines]}))},true);
+}
+function queueCommunityNotice(key,title,lines,hash=""){
+  queueInformationalNotice({key,build:async s=>s.managers.filter(m=>m.email&&m.communityEmails!==false).map(m=>({email:m.email,title,label:"CLUBHOUSE NEWS",subject:"DLeague | "+title,lines:["Hello "+m.displayName+",",...lines,"Open Clubhouse: "+clubhouseLink(hash)],url:clubhouseLink(hash)}))});
+}
+let adminMailDraining=false;
+async function queueAdminEvent(key,subject,lines,backup=false){
+  if(DEMO_MODE||!mailer)return;
+  const s=await loadStore();
+  s.settings.adminEmailOutbox=s.settings.adminEmailOutbox||{};
+  s.settings.adminEmailReceipts=s.settings.adminEmailReceipts||{};
+  if(s.settings.adminEmailReceipts[key])return;
+  if(!s.settings.adminEmailOutbox[key]){
+    s.settings.adminEmailOutbox[key]={subject,lines,backup,at:nowISO()};
+    await persistStore();
+  }
+  setImmediate(()=>drainAdminMail().catch(e=>console.warn("[admin mail]",e.message)));
+}
+async function queueAdminBackup(key){
+  return queueAdminEvent("backup:"+key,"DLeague | Backup — "+key,["A new verified Clubhouse export is attached. Keep this file private; it contains sensitive account and financial records."],true);
+}
+async function drainAdminMail(){
+  if(DEMO_MODE||!mailer||adminMailDraining)return;
+  adminMailDraining=true;
+  try{
+    const s=await loadStore();
+    const pending=s.settings.adminEmailOutbox||{};
+    for(const [key,job] of Object.entries(pending)){
+      try{
+        const id="dleague-admin-"+crypto.createHash("sha256").update(key).digest("hex");
+        const attachments=[];
+        if(job.backup){
+          if(!notificationSnapshot())throw Error("backup readiness check failed");
+          const snap={};
+          for(const row of db.prepare("SELECT key,value FROM store").all())snap[row.key]=JSON.parse(row.value);
+          validateSnapshot(snap,s);
+          // Export goes only to the configured private commissioner account, never the community.
+          attachments.push({filename:"d-league-export-"+key.replace(/[^a-zA-Z0-9_-]/g,"-")+".json",content:Buffer.from(JSON.stringify(snap,null,2))});
+        }
+        await mailer.sendMail({from:process.env.FROM_EMAIL||ADMIN_EMAIL,to:ADMIN_EMAIL,subject:job.subject,text:job.lines.join("\n\n"),attachments,notificationKey:id});
+        s.settings.adminEmailReceipts=s.settings.adminEmailReceipts||{};
+        s.settings.adminEmailReceipts[key]=nowISO();
+        delete pending[key];
+        await persistStore();
+      }catch(e){console.warn("[admin mail] deferred "+key+" "+String(e.message).slice(0,140));}
+    }
+  }finally{adminMailDraining=false;}
+}
 
 
 /* Non-financial communications use their own switch and never change the league.
    In production, enable only after the same persistence and dedupe review. */
-function queueInformationalNotice(job) {
-  if (DEMO_MODE || !process.env.RESEND_API_KEY || process.env.DLEAGUE_INFORMATIONAL_EMAILS !== "true") return;
+function queueInformationalNotice(job,settlement=false) {
+  if (DEMO_MODE || !process.env.RESEND_API_KEY || process.env[settlement?"DLEAGUE_SETTLEMENT_EMAILS":"DLEAGUE_INFORMATIONAL_EMAILS"] !== "true") return;
   const cutoff=Date.parse(process.env.DLEAGUE_NOTIFICATIONS_FROM||"");
   if(!Number.isFinite(cutoff)||Date.now()<cutoff) return;
   notificationTail=notificationTail.then(async()=>{
@@ -293,42 +370,19 @@ function paidNoticeManagers(s,comp){
   return s.managers.filter(m=>s.payments.some(p=>p.managerId===m.id&&p.competition===comp&&p.status==="confirmed"));
 }
 function queueFplInformational(events){
-  if(process.env.DLEAGUE_INFORMATIONAL_EMAILS!=="true")return;
-  const deadline=events.filter(e=>!e.finished && Date.parse(e.deadline_time)>Date.now()).sort((a,b)=>Date.parse(a.deadline_time)-Date.parse(b.deadline_time))[0];
-  // Send only during the final 12 hours; no stale reminders.
-  if(deadline&&Date.parse(deadline.deadline_time)-Date.now()<=12*3600000){
-    queueInformationalNotice({key:"fpl-deadline:"+deadline.id,build:async s=>paidNoticeManagers(s,"fpl").map(m=>({
-      email:m.email,title:"YOUR NEXT DEADLINE",label:"FPL GAMEWEEK "+deadline.id,subject:"DLeague | GW"+deadline.id+" deadline reminder",
-      lines:["Hello "+m.displayName+",","Your FPL deadline is "+new Date(deadline.deadline_time).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"})+".","Review your squad before the deadline. Good luck!"]
-    }))});
-  }
-  // Official H2H fixtures only, with both point totals and a completed event.
-  const recent=events.filter(e=>e.finished&&Date.parse(e.deadline_time)>Date.now()-7*86400000).sort((a,b)=>b.id-a.id)[0];
+  // Weekly results already include H2H and the next deadline. Do not send two additional emails.
+  // Retry only recent, post-cutoff settled rounds; original receipt key prevents duplicate mail.
+  const cutoff=Date.parse(process.env.DLEAGUE_NOTIFICATIONS_FROM||"");
   const floor=Number(process.env.DLEAGUE_FIRST_FPL_GW||0);
-  if(recent&&floor>0&&recent.id>=floor){
-    queueInformationalNotice({key:"h2h:"+recent.id,build:async s=>{
-      const league=String(s.settings.leagueIds?.fplH2h||"");
-      if(!/^[1-9]\d*$/.test(league))return [];
-      const managers=paidNoticeManagers(s,"fpl");
-      const map=new Map(managers.filter(m=>m.fpl?.teamId).map(m=>[String(m.fpl.teamId),m]));
-      const out=[];
-      for(let page=1;page<=20;page++){
-        const data=await safeFetchJSON(FPL_BASE+"/leagues-h2h-matches/league/"+league+"/?event="+recent.id+"&page="+page);
-        if(!data||!Array.isArray(data.results)||typeof data.has_next!=="boolean")return [];
-        for(const match of data.results){
-          if(Number(match.event)!==recent.id||typeof match.entry_1_points!=="number"||typeof match.entry_2_points!=="number")continue;
-          const a=map.get(String(match.entry_1_entry)),b=map.get(String(match.entry_2_entry));
-          if(!a||!b||a.id===b.id)continue;
-          for(const [me,op,p,q] of [[a,b,match.entry_1_points,match.entry_2_points],[b,a,match.entry_2_points,match.entry_1_points]]){
-            out.push({email:me.email,title:p>q?"HEAD-TO-HEAD VICTORY":p<q?"HEAD-TO-HEAD RESULT":"HEAD-TO-HEAD DRAW",label:"FPL GW"+recent.id+" H2H",subject:"DLeague | GW"+recent.id+" H2H result",lines:["Hello "+me.displayName+",","Your official H2H result against "+op.displayName+": "+p+"–"+q+".",p>q?"Congratulations!":p<q?"Onto the next gameweek.":"Honours even."],stats:[["YOUR SCORE",p],["OPPONENT",q]],winner:p>q});
-          }
-        }
-        if(!data.has_next)return out;
-      }
-      return [];
-    }});
+  if(!Number.isFinite(cutoff)||floor<1)return;
+  const s=getStore();
+  for(const e of events.filter(e=>e.finished===true&&e.id>=floor)){
+    const rows=(s.ledger||[]).filter(l=>l.type==="weekly_win"&&l.competition==="fpl"&&Number(l.round)===e.id&&Date.parse(l.at)>=cutoff&&Date.now()-Date.parse(l.at)<72*3600000);
+    if(!rows.length)continue;
+    queueCompetitionNotice({kind:"round",key:"fpl:"+e.id,comp:"fpl",round:e.id,entryIds:rows.map(l=>l.id)});
   }
 }
+
 function queueMonthlyWalletNotice(){
   if(process.env.DLEAGUE_MONTHLY_STATEMENTS!=="true")return;
   // Nigeria calendar month, only first local day. No historical catch-up.
@@ -1552,7 +1606,8 @@ function getPredictionsList(s) {
 }
 
 function livePrediction(s) {
-  return getPredictionsList(s).find(p => p && (p.status === 'open' || p.status === 'locked')) || null;
+  const list=getPredictionsList(s);
+  return list.find(p=>p?.status==="open")||list.filter(p=>p?.status==="locked").sort((a,b)=>(b.round||0)-(a.round||0))[0]||null;
 }
 
 function parsePredictionOptions(raw) {
@@ -2141,6 +2196,7 @@ async function settleWeeklyPotFinal(comp, round, noticeOptions = {}) {
   writeAtomicCollection('ledger', s.ledger || []);
   await persistStore();
   await logEvent("pot_settled", { comp, round, winners: tiedWinners.map(w => w.managerId), amount: pot.winnerShare });
+  if (!alreadyWin) await queueAdminBackup("settled-"+comp+"-"+round);
   if (!alreadyWin && noticeUclFinal && Number.isInteger(Number(round)) && Number(round)>0) queueCompetitionNotice({kind:"round", key:comp+":"+round, comp, round:Number(round), entryIds:(s.ledger||[]).filter(l=>l.type==="weekly_win" && l.competition===comp && Number(l.round)===Number(round)).map(l=>l.id)});
 
   return pot.winnerShare;
@@ -2592,7 +2648,7 @@ async function settleBeef(beefId, winnerManagerId) {
   writeAtomicCollection('beefs', s.beefs || []);
   await persistStore();
   await logEvent("beef_settled", { beefId, winner: winner.id, winnerShare });
-  queueNewLedgerNotice(s,notificationBefore,{kind:"beef",key:beefId,label:"BEEF: "+beef.category,audience:Object.keys(beef.paidBy||{})},["beef_win"]);
+  queueNewLedgerNotice(s,notificationBefore,{kind:"beef",key:beefId,label:"BEEF: "+beef.category,audience:[...new Set([beef.proposerId,...(beef.participants||[]),...(beef.opponentIds||[]),...Object.keys(beef.paidBy||{})].filter(Boolean))]},["beef_win"]);
   return true;
 }
 
@@ -2634,7 +2690,7 @@ async function settleBeefTied(beefId, winnerIds) {
   writeAtomicCollection('beefs', s.beefs || []);
   await persistStore();
   await logEvent("beef_settled", { beefId, winners: winnerIds, winnerShare, tie: true });
-  queueNewLedgerNotice(s,notificationBefore,{kind:"beef",key:beefId,label:"BEEF: "+beef.category,audience:Object.keys(beef.paidBy||{})},["beef_win"]);
+  queueNewLedgerNotice(s,notificationBefore,{kind:"beef",key:beefId,label:"BEEF: "+beef.category,audience:[...new Set([beef.proposerId,...(beef.participants||[]),...(beef.opponentIds||[]),...Object.keys(beef.paidBy||{})].filter(Boolean))]},["beef_win"]);
   return true;
 }
 
@@ -2726,11 +2782,13 @@ async function autoSettleIfNeeded(comp="all", events=null) {
       const official=events || (await safeFetchJSON(FPL_BASE+"/bootstrap-static/"))?.events;
       if(official?.length) {
         fplEvents=official;
+        await maintainWeeklyEntries(s,official);
         for(const event of official.filter(e=>e.finished===true).sort((a,b)=>a.id-b.id)){
           const round=Number(event.id);
           if(!finalRoundScores(s,"fpl",round))continue;
           await settleWeeklyPot("fpl",round,{events:official});
           await autoSettleBeefs(round);
+          await settleAutomaticPredictions(s,round);
         }
         if(official.some(e=>e.id===38&&e.finished===true)&&finalRoundScores(s,"fpl",38))await settleEndOfSeasonH2HAndRunners();
       }
@@ -2751,6 +2809,54 @@ function entryDeadlinePassed(round, savedDeadline) {
   return !Number.isFinite(deadline)||Date.now()>=deadline;
 }
 
+async function maintainWeeklyEntries(s, events) {
+  let dirty=false;
+  for(const b of s.beefs||[]) if(["proposed","accepted"].includes(b.status)&&!b.locked&&b.joinDeadline&&entryDeadlinePassed(b.joinDeadline,b.deadlineAt)){
+    b.locked=true;b.lockedAt=nowISO();dirty=true;
+  }
+  const list=getPredictionsList(s);
+  for(const p of list) if(p.status==="open"&&p.round&&entryDeadlinePassed(p.round,p.deadlineAt)){
+    p.status="locked";p.lockedAt=nowISO();dirty=true;
+  }
+  const next=nextOpenEvent(events);
+  // Preserve manual historical predictions rather than guessing their target.
+  if(next&&!list.some(p=>Number(p.round)===next.id)&&!list.some(p=>["open","locked"].includes(p.status)&&!p.round)){
+    const metric=["top-score","average","above-average"][next.id%3];
+    const options=metric==="top-score"?["Under 70","70–89","90 or more"]:metric==="average"?["Under 45","45–59","60 or more"]:["Less than half","Exactly half","More than half"];
+    const question=metric==="top-score"?"Highest paid DLeague FPL manager score":metric==="average"?"Official FPL gameweek average":"Share of paid DLeague managers scoring strictly above the official FPL average";
+    list.push({id:"auto-fpl-gw-"+next.id,round:next.id,deadlineAt:next.deadline_time,metric,title:"GW"+next.id+": "+question+"?",prize:5000,options,status:"open",votes:[],winners:[],createdAt:nowISO()});
+    dirty=true;
+  }
+  if(dirty)await persistStore();
+}
+async function settleAutomaticPredictions(s,round){
+  const rows=finalRoundScores(s,"fpl",round);
+  const event=fplEvents.find(e=>Number(e.id)===round&&e.finished===true);
+  if(!rows||!event)return;
+  for(const pred of getPredictionsList(s).filter(p=>p.metric&&Number(p.round)===round&&p.status!=="settled")){
+    const avg=event.average_entry_score;
+    let answer;
+    if(pred.metric==="top-score"){const max=Math.max(...rows.map(r=>r.points));answer=max<70?"Under 70":max<90?"70–89":"90 or more";}
+    else if(!Number.isFinite(avg))continue;
+    else if(pred.metric==="average")answer=avg<45?"Under 45":avg<60?"45–59":"60 or more";
+    else if(pred.metric==="above-average"){const n=rows.filter(r=>r.points>avg).length;answer=n*2<rows.length?"Less than half":n*2===rows.length?"Exactly half":"More than half";}
+    else continue;
+    const audience=[...new Set((pred.votes||[]).map(v=>v.managerId))];
+    const eligible=new Set(rows.map(r=>r.managerId));
+    const winners=[...new Set((pred.votes||[]).filter(v=>eligible.has(v.managerId)&&v.text===answer&&Date.parse(v.at)<Date.parse(pred.deadlineAt)).map(v=>v.managerId))].sort();
+    if((s.ledger||[]).some(l=>l.predictionId===pred.id)){console.warn("[PREDICTION] ledger already exists "+pred.id);continue;}
+    const prize=Math.max(0,Math.floor(Number(pred.prize)||0));
+    pred.winners=winners.map((id,i)=>{
+      const amount=Math.floor(prize/winners.length)+(i===0?prize%winners.length:0);
+      s.ledger.push({id:generateId("ldg"),type:"prediction_win",managerId:id,competition:"fpl",round,predictionId:pred.id,amount,note:"Prediction of the Week: "+pred.title,at:nowISO()});
+      return {managerId:id,displayName:s.managers.find(m=>m.id===id)?.displayName||id,amount};
+    });
+    pred.status="settled";pred.settledAt=nowISO();pred.noWinner=!winners.length;pred.answer=answer;
+    await persistStore();
+    queueParticipantResult("prediction:"+pred.id,audience,pred.title,["Correct answer: "+answer,winners.length?"Winners: "+pred.winners.map(w=>w.displayName+" ("+notificationMoney(w.amount)+")").join(", "):"No correct prediction. No prize credited."],"prediction");
+    await queueAdminBackup("prediction-"+pred.id);
+  }
+}
 async function autoAwardPresets(comp, round) {
   const s = await loadStore();
   const notificationBefore = notificationLedgerIds(s);
@@ -5330,6 +5436,7 @@ app.post("/api/admin/prediction", async (req, res) => {
   const s = await loadStore();
   const list = getPredictionsList(s);
   let live = livePrediction(s);
+  if(live?.metric)return res.status(409).json({error:"Automatic weekly prediction cannot be edited. Settle the existing prediction first."});
   if (live) {
     live.title = t;
     live.prize = amt;
@@ -5362,6 +5469,8 @@ app.post("/api/predictions/:id/vote", async (req, res) => {
   const s = await loadStore();
   const pred = getPredictionsList(s).find(p => p.id === req.params.id);
   if (!pred) return res.status(404).json({ error: "Prediction not found" });
+  if(pred.round&&entryDeadlinePassed(pred.round,pred.deadlineAt))return res.status(400).json({error:"Official FPL deadline has passed."});
+  if(pred.metric&&!isFullyPaidFor(mgr,"fpl"))return res.status(403).json({error:"Paid FPL membership required."});
   if (pred.status !== "open") return res.status(400).json({ error: "Predictions are locked. No more entries." });
   const opts = parsePredictionOptions(pred.options);
   if (opts.length) {
@@ -5505,6 +5614,7 @@ app.post("/api/admin/prediction/:id/unlock", async (req, res) => {
   const pred = getPredictionsList(s).find(p => p.id === req.params.id);
   if (!pred) return res.status(404).json({ error: "Prediction not found" });
   if (pred.status === "settled") return res.status(400).json({ error: "Already settled" });
+  if(pred.round&&entryDeadlinePassed(pred.round,pred.deadlineAt))return res.status(400).json({error:"Official deadline passed; cannot reopen."});
   pred.status = "open";
   pred.lockedAt = null;
   await persistStore();
@@ -5546,7 +5656,9 @@ app.post("/api/admin/prediction/:id/settle", async (req, res) => {
   pred.noWinner = unique.length === 0;
   await persistStore();
   await logEvent("prediction_settled", { id: pred.id, winners: unique, pot, noWinner: unique.length === 0 });
-  queueNewLedgerNotice(s,notificationBefore,{kind:"prediction",key:pred.id,label:"PREDICTION: "+pred.title,audience:(pred.votes||[]).map(v=>v.managerId)},["prediction_win"]);
+  if(unique.length)queueNewLedgerNotice(s,notificationBefore,{kind:"prediction",key:pred.id,label:"PREDICTION: "+pred.title,audience:(pred.votes||[]).map(v=>v.managerId)},["prediction_win"]);
+  else queueParticipantResult("prediction:"+pred.id,(pred.votes||[]).map(v=>v.managerId),pred.title,["No correct prediction. No prize credited."],"prediction");
+  await queueAdminBackup("prediction-"+pred.id);
   const msg = unique.length
     ? `Settled. ₦${pot} split among ${unique.length} winner(s).`
     : `Settled with no winner. Prize not paid out.`;
@@ -5807,6 +5919,11 @@ app.post("/api/beef/propose", async (req, res) => {
   const s = await loadStore();
   const opponentList = Array.isArray(opponentIds) ? opponentIds : [opponentIds];
   const currentGW = (s.settings.currentRound && s.settings.currentRound.fpl) || null;
+  if(!fplEvents.length)fplEvents=(await safeFetchJSON(FPL_BASE+"/bootstrap-static/"))?.events||[];
+  const target=joinDeadline?fplEvents.find(e=>e.id===Number(joinDeadline)):nextOpenEvent();
+  if(!target||entryDeadlinePassed(target.id,target.deadline_time))return res.status(400).json({error:"Choose an upcoming gameweek before its official deadline."});
+  if(!Number.isFinite(Number(stake))||Number(stake)<=0||!isFullyPaidFor(mgr,"fpl"))return res.status(400).json({error:"Valid stake and paid FPL membership required."});
+  if(paidFromWallet&&getWalletBalance(mgr.id)<Number(stake))return res.status(400).json({error:"Insufficient wallet funds."});
   const beef = {
     id: generateId("beef"),
     proposerId: mgr.id,
@@ -5820,12 +5937,14 @@ app.post("/api/beef/propose", async (req, res) => {
     at: nowISO(),
     paidBy: {},
     locked: false,
-    joinDeadline: Math.max(1, joinDeadline || (currentGW ? currentGW + 1 : 1)),  // default to next/upcoming GW after current finalized (not concluded)
+    deadlineAt:target.deadline_time,
+    joinDeadline: target.id,  // default to next/upcoming GW after current finalized (not concluded)
     lockedAt: null,
     autoSettle: !!BEEF_LOGIC_MAP[category]  // only preset logic categories auto-settle; user custom categories stay manual to prevent wrong auto-settlement
   };
   if (paidFromWallet) {
     const paidAmt = Number(stake);
+    s.ledger.push({id:generateId("ldg"),type:"beef_stake_wallet",managerId:mgr.id,amount:-paidAmt,note:"Beef stake from wallet for "+category,at:nowISO()});
     beef.paidBy[mgr.id] = { amount: paidAmt, ref: 'wallet', paidAt: nowISO() };
     beef.totalStaked = paidAmt;
     const cut = Math.floor(paidAmt * 0.1);
@@ -5854,23 +5973,8 @@ app.post("/api/beef/propose", async (req, res) => {
   writeAtomicCollection('settings', s.settings || {});
   await persistStore();
 
-  // Notify opponents via email (if configured) and log for WhatsApp share
-  const s2 = await loadStore();
-  for (const oppId of beef.opponentIds) {
-    const opp = s2.managers.find(m => m.id === oppId);
-    if (opp && opp.email) {
-      const text = `Hi ${opp.displayName},\n\n${beef.proposerName} has challenged you in D League!\n\nCategory: ${beef.category}\nStake: ₦${beef.stake}\nStatus: proposed (pay stake to accept)\n\nLog in to accept: ${process.env.RENDER_EXTERNAL_URL || 'https://d-league-clubhouse.onrender.com'}\n\nWhatsApp your group if needed.`;
-      await sendEmail(opp.email, `D League Beef Challenge from ${beef.proposerName}`, text);
-    }
-  }
-  // Confirm to proposer
-  const textProposer = `Your beef challenge to ${beef.opponentIds.length} manager(s) for "${beef.category}" (₦${beef.stake}) has been recorded. Opponents notified via email if configured.`;
-  await sendEmail(mgr.email, 'Beef Proposed - D League', textProposer);
-
-  // Also notify admin for visibility
-  if (ADMIN_EMAIL) {
-    await sendEmail(ADMIN_EMAIL, `New Beef Proposed: ${beef.category}`, `Proposer: ${mgr.displayName} (${mgr.email})\nOpponents: ${beef.opponentIds.length}\nStake: ₦${beef.stake}\nCategory: ${beef.category}`);
-  }
+  const names=beef.opponentIds.map(id=>s.managers.find(m=>m.id===id)?.displayName||"Manager").join(", ");
+  queueCommunityNotice("beef-created:"+beef.id,"New beef: "+beef.category,[beef.proposerName+" challenged "+names+".","Stake: "+notificationMoney(beef.stake)+" | GW"+beef.joinDeadline,"Join before the official FPL deadline. Log in, open the challenge and pay your stake."],"#beef="+encodeURIComponent(beef.id));
 
   res.json({ ok: true, beef });
 });
@@ -5883,7 +5987,7 @@ app.post("/api/beef/pay-stake", async (req, res) => {
   const s = await loadStore();
   const beef = (s.beefs || []).find(b => b.id === beefId);
   if (!beef) return res.status(404).json({ error: "Beef not found" });
-  if (beef.locked) return res.status(400).json({ error: "Beef is locked" });
+  if (beef.locked||entryDeadlinePassed(beef.joinDeadline,beef.deadlineAt)||!["proposed","accepted"].includes(beef.status)) return res.status(400).json({ error: "Beef is locked" });
   const parts = beef.participants || [beef.proposerId, ...(beef.opponentIds || [])];
   if (!parts.includes(mgr.id)) return res.status(403).json({ error: "Not a participant" });
   beef.paidBy = beef.paidBy || {};
@@ -5953,7 +6057,8 @@ app.post("/api/beef/accept", async (req, res) => {
   const beef = (s.beefs || []).find(b => b.id === beefId);
   if (!beef) return res.status(404).json({ error: "Beef not found" });
   if (beef.status !== "proposed") return res.status(400).json({ error: "Beef not in proposed state" });
-  if (beef.locked) {
+  if(![beef.proposerId,...(beef.opponentIds||[]),...(beef.participants||[])].includes(mgr.id))return res.status(403).json({error:"Join the beef first."});
+  if (beef.locked||entryDeadlinePassed(beef.joinDeadline,beef.deadlineAt)) {
     return res.status(400).json({ error: "This beef is locked. Accepts not allowed." });
   }
 
@@ -6016,11 +6121,10 @@ app.post("/api/beef/request-join", async (req, res) => {
   const { beefId } = req.body || {};
   const s = await loadStore();
   const beef = (s.beefs || []).find(b => b.id === beefId);
-  if (!beef || beef.status !== 'accepted') {
-    return res.status(400).json({ error: "Beef must be accepted by original parties before join requests open" });
-  }
-  if (beef.locked) {
-    return res.status(400).json({ error: "This beef is locked by admin. No new joins allowed." });
+  if(!beef||!['accepted','proposed'].includes(beef.status))return res.status(400).json({error:'Beef is closed'});
+  if(!isFullyPaidFor(mgr,'fpl'))return res.status(403).json({error:'Paid FPL membership required'});
+  if (beef.locked||entryDeadlinePassed(beef.joinDeadline,beef.deadlineAt)) {
+    return res.status(400).json({ error: "Official deadline passed. No new joins allowed." });
   }
   const currentGW = (s.settings.currentRound && s.settings.currentRound.fpl) || 0;
   if (beef.joinDeadline && currentGW > beef.joinDeadline) {
@@ -6032,26 +6136,11 @@ app.post("/api/beef/request-join", async (req, res) => {
     return res.status(400).json({ error: "Already participating" });
   }
 
-  beef.joinRequests = beef.joinRequests || [];
-  if (!beef.joinRequests.includes(mgr.id)) {
-    beef.joinRequests.push(mgr.id);
-  }
-  beef.joinApprovals = beef.joinApprovals || {};
-  if (!beef.joinApprovals[mgr.id]) beef.joinApprovals[mgr.id] = [];
-
-  await logEvent("beef_join_requested", { beefId, requester: mgr.email });
-  writeAtomicCollection('beefs', s.beefs || []);
-  writeAtomicSidecar(s);
+  // Open participation: the authenticated, eligible manager joins directly; payment remains mandatory.
+  beef.participants=[...new Set([...currentParts,mgr.id])];
+  beef.joinRequests=(beef.joinRequests||[]).filter(id=>id!==mgr.id);
+  beef.status="accepted";
   await persistStore();
-
-  // Notify current participants
-  const s2 = await loadStore();
-  currentParts.forEach(pid => {
-    const p = s2.managers.find(m => m.id === pid);
-    if (p && p.email && p.id !== mgr.id) {
-      sendEmail(p.email, `Join Request for Beef`, `${mgr.displayName} wants to join the beef "${beef.category}" for ₦${beef.stake}. Check the Clubhouse to approve or decline.`);
-    }
-  });
 
   res.json({ ok: true });
 });
@@ -6065,6 +6154,7 @@ app.post("/api/beef/respond-join", async (req, res) => {
   const beef = (s.beefs || []).find(b => b.id === beefId);
   if (!beef) return res.status(404).json({ error: "Beef not found" });
 
+  if(beef.locked||entryDeadlinePassed(beef.joinDeadline,beef.deadlineAt))return res.status(400).json({error:"Official deadline passed"});
   const currentParts = beef.participants || [beef.proposerId, ...(beef.opponentIds || [])];
   const isAdmin = mgr.email && mgr.email.toLowerCase() === 'bolade.oladejo@gmail.com';
   if (!currentParts.includes(mgr.id) && !isAdmin) {
@@ -7220,6 +7310,7 @@ async function boot() {
       try {
         await syncFPL();
         await syncUCL();
+        await drainAdminMail();
       } catch (e) { console.error('[AUTO] initial sync error', e); }
     }, 10000);
 
@@ -7229,6 +7320,7 @@ async function boot() {
         console.log('[AUTO SYNC] Running periodic refresh and settle...');
         await syncFPL();
         await syncUCL();
+        await drainAdminMail();
       } catch (e) { console.error('[AUTO] periodic error', e); }
     }, 30 * 60 * 1000);
   }
