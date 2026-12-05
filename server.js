@@ -1997,7 +1997,33 @@ function calculateRoundPot(compKey, round, paidCount) {
 
 // ============ AUTO SETTLEMENT & PAYOUTS (for live) ============
 
+const settlingRounds = new Map();
+let fplEvents = [];
+function finalRoundScores(s, comp, round) {
+  const eligible = getEligibleManagers(comp);
+  if (!eligible.length || !Number.isInteger(round) || round < 1 || round > (comp==="fpl"?38:17)) return null;
+  const rows = eligible.map(m => (s.scores||[]).filter(sc=>sc.managerId===m.id && sc.competition===comp && Number(sc.round)===round && sc.isFinal===true && !sc.simulated && Number.isFinite(sc.points) && (comp==="fpl"?sc.source==="official-fpl":sc.source==="manual-admin")));
+  return rows.every(r=>r.length===1) ? rows.map(r=>r[0]) : null;
+}
 async function settleWeeklyPot(comp, round, noticeOptions = {}) {
+  round=Number(round);
+  const key=comp+":"+round;
+  if(settlingRounds.has(key)) return settlingRounds.get(key);
+  const task=(async()=>{
+    if(comp==="fpl"){
+      const events=noticeOptions.events || (await safeFetchJSON(FPL_BASE+"/bootstrap-static/"))?.events;
+      if(!events?.some(e=>Number(e.id)===round && e.finished===true)) return 0;
+    } else if(comp!=="ucl") return 0;
+    const s=await loadStore();
+    const rows=finalRoundScores(s,comp,round);
+    if(!rows) { console.log("[SETTLE] deferred incomplete final scores "+key); return 0; }
+    if((s.ledger||[]).some(l=>l.type==="weekly_win"&&l.competition===comp&&Number(l.round)===round))return 0;
+    return settleWeeklyPotFinal(comp,round,noticeOptions);
+  })().finally(()=>settlingRounds.delete(key));
+  settlingRounds.set(key,task);
+  return task;
+}
+async function settleWeeklyPotFinal(comp, round, noticeOptions = {}) {
   const s = await loadStore();
   const eligible = getEligibleManagers(comp);
   const paidCount = eligible.filter(m => isFullyPaidFor(m, comp)).length;
@@ -2008,28 +2034,11 @@ async function settleWeeklyPot(comp, round, noticeOptions = {}) {
 
   const pot = calculateRoundPot(comp, round, paidCount);
 
-  // Fetch fresh points from FPL /picks/ for this round to guarantee settlement uses exact FPL final points.
-  // This ensures no disparity from stored/live data affects who wins the pot.
-  let scores = [];
-  if (comp === 'fpl') {
-    const managersWithTeam = eligible.filter(m => isFullyPaidFor(m, comp) && m.fpl && m.fpl.teamId);
-    for (const mgr of managersWithTeam) {
-      try {
-        const pUrl = `${FPL_BASE}/entry/${mgr.fpl.teamId}/event/${round}/picks/`;
-        const pData = await safeFetchJSON(pUrl);
-        if (pData && pData.entry_history && typeof pData.entry_history.points === 'number') {
-          scores.push({ managerId: mgr.id, points: pData.entry_history.points });
-        }
-      } catch (e) {
-        console.warn(`[SETTLE] could not fetch fresh FPL points for mgr ${mgr.id} round ${round}: ${e.message}`);
-      }
-    }
-  }
-  if (scores.length === 0) {
-    // Fallback to stored final scores (used for UCL manual/admin-entered scores, or if FPL fetch fails)
-    scores = s.scores.filter(sc => sc.competition === comp && sc.round === round && typeof sc.points === 'number' && sc.isFinal);
-  }
-  if (!scores.length) return 0;
+  // Only the exact round's complete, verified final scores may authorize money movement.
+  const complete = finalRoundScores(s,comp,round);
+  if(!complete)return 0;
+  const scores=complete.map(sc=>({...sc}));
+
   scores.sort((a, b) => b.points - a.points);
 
   // Ensure the store reflects the points for this round (isFinal). Use appropriate source.
@@ -2046,17 +2055,17 @@ async function settleWeeklyPot(comp, round, noticeOptions = {}) {
   // Guard against duplicate win credits (prevents double wallet credits and fake win counts)
   const alreadyWin = (s.ledger || []).some(l => l.competition === comp && l.round === round && l.type === 'weekly_win');
   if (!alreadyWin) {
-    const curWeeklyBoost = (s.settings.weeklyBoosts && s.settings.weeklyBoosts[round]) || 0;
+    const curWeeklyBoost = comp==="fpl" ? Number(s.settings.weeklyBoosts?.[round] || 0) : 0;
     const totalForWinners = pot.winnerShare + curWeeklyBoost;
     const sharePerWinner = Math.floor(totalForWinners / tiedWinners.length);
-    tiedWinners.forEach(w => {
+    tiedWinners.forEach((w,i) => {
       s.ledger.push({
         id: generateId("ldg"),
         type: "weekly_win",
         managerId: w.managerId,
         competition: comp,
         round,
-        amount: sharePerWinner,
+        amount: sharePerWinner + (i===0 ? totalForWinners-sharePerWinner*tiedWinners.length : 0),
         note: `${comp.toUpperCase()} GW/MD ${round} winner (90%${curWeeklyBoost ? ' + boosts' : ''} split for tie)`,
         at: nowISO()
       });
@@ -2118,7 +2127,7 @@ async function settleWeeklyPot(comp, round, noticeOptions = {}) {
         round,
         comp,
         winners: tiedWinners.map(w => ({id: w.managerId, points: w.points})),
-        pot: pot.winnerShare,
+        pot: pot.winnerShare + (comp==="fpl"?Number(s.settings.weeklyBoosts?.[round]||0):0),
         split: tiedWinners.length > 1,
         at: nowISO()
       });
@@ -2132,7 +2141,7 @@ async function settleWeeklyPot(comp, round, noticeOptions = {}) {
   writeAtomicCollection('ledger', s.ledger || []);
   await persistStore();
   await logEvent("pot_settled", { comp, round, winners: tiedWinners.map(w => w.managerId), amount: pot.winnerShare });
-  if (((comp==="fpl" && !alreadyWin) || (comp==="ucl" && noticeOptions.explicitUclFinalize===true)) && noticeUclFinal && Number.isInteger(Number(round)) && Number(round)>0) queueCompetitionNotice({kind:"round", key:comp+":"+round, comp, round:Number(round), entryIds:(s.ledger||[]).filter(l=>l.type==="weekly_win" && l.competition===comp && Number(l.round)===Number(round)).map(l=>l.id)});
+  if (!alreadyWin && noticeUclFinal && Number.isInteger(Number(round)) && Number(round)>0) queueCompetitionNotice({kind:"round", key:comp+":"+round, comp, round:Number(round), entryIds:(s.ledger||[]).filter(l=>l.type==="weekly_win" && l.competition===comp && Number(l.round)===Number(round)).map(l=>l.id)});
 
   return pot.winnerShare;
 }
@@ -2326,8 +2335,8 @@ function getManagerRoundData(managerId, round, s) {
 function computeBeefWinner(beef, round, s) {
   const logicKey = beef.category || '';
   const logic = BEEF_LOGIC_MAP[logicKey] || logicKey;
-  const parts = [beef.proposerId, ...(beef.opponentIds || []), ...(beef.participants || [])].filter(Boolean);
-  if (!parts.length) return null;
+  const parts = [...new Set([beef.proposerId, ...(beef.opponentIds || []), ...(beef.participants || [])].filter(Boolean))].filter(id=>Number(beef.paidBy?.[id]?.amount)>=Number(beef.stake));
+  if (parts.length<2) return null;
 
   let bests = [];
   let bestScore = -Infinity;
@@ -2377,9 +2386,8 @@ async function autoSettleBeefs(round) {
   }
   const toSettle = (s.beefs || []).filter(b =>
     b.status === 'accepted' &&
-    (b.joinDeadline || 0) <= round &&
+    Number(b.joinDeadline) === round &&
     b.autoSettle === true &&
-    !b.locked &&
     !['settled', 'declined', 'cancelled'].includes(b.status)
   );
   if (!toSettle.length) return;
@@ -2388,10 +2396,12 @@ async function autoSettleBeefs(round) {
   for (const beef of toSettle) {
     try {
       // Only auto if final data exists for all participants (prevents wrong settlement on incomplete data)
-      const parts = [beef.proposerId, ...(beef.opponentIds || []), ...(beef.participants || [])].filter(Boolean);
+      const parts = [...new Set([beef.proposerId, ...(beef.opponentIds || []), ...(beef.participants || [])].filter(Boolean))].filter(id=>Number(beef.paidBy?.[id]?.amount)>=Number(beef.stake));
+      if(parts.length<2||!beef.prizePot)continue;
       const hasFinalData = parts.every(pid => {
-        const sc = (s.scores || []).find(sc => sc.managerId === pid && sc.competition === 'fpl' && sc.round === round && sc.isFinal);
-        return !!sc;
+        const sc = (s.scores || []).find(sc => sc.managerId === pid && sc.competition === 'fpl' && Number(sc.round) === round && sc.isFinal && sc.source==='official-fpl' && !sc.simulated && Number.isFinite(sc.points));
+        const picks=sc?.picks||sc?.extra?.picks;
+        return !!sc&&(BEEF_LOGIC_MAP[beef.category]==='highestTotal'||(Array.isArray(picks)&&picks.length===15&&picks.every(p=>Number.isFinite(p.points))));
       });
       if (!hasFinalData) {
         console.log(`[AUTO BEEF] Skipping ${beef.id} - not all final data for round ${round}`);
@@ -2568,7 +2578,7 @@ async function settleBeef(beefId, winnerManagerId) {
     managerId: winner.id,
     beefId: beef.id,
     competition: "fpl",
-    round: (s.settings.currentRound && s.settings.currentRound.fpl) || 0,
+    round: Number(beef.joinDeadline)||0,
     amount: winnerShare,
     note: `Won beef "${beef.category}" — 90% pot (cuts already taken immediately on stakes)`,
     at: nowISO()
@@ -2606,7 +2616,7 @@ async function settleBeefTied(beefId, winnerIds) {
       type: "beef_win",
       managerId: w.id,
       competition: "fpl",
-      round: (s.settings.currentRound && s.settings.currentRound.fpl) || 0,
+      round: Number(beef.joinDeadline)||0,
       amount: amt,
       note: `Won beef "${beef.category}" (tied split of 90% pot, house cut already taken)`,
       at: nowISO()
@@ -2708,41 +2718,37 @@ async function cancelBeef(beefId) {
   return true;
 }
 
-async function autoSettleIfNeeded() {
-  const s = await loadStore();
-  const curF = s.settings.currentRound.fpl;
-  const curU = s.settings.currentRound.ucl;
-
-  // Autosettle = credit winners to wallet (via ledger entries).
-  // No auto bank transfer here. Winner must explicitly request payout to bank.
-  await settleWeeklyPot("fpl", curF - 1);
-  await settleWeeklyPot("ucl", curU - 1);
-
-  // Auto distribute UCL end of season pots (overall + 2nd/3rd from MD reserves) once all MDs done
-  if (curU >= 17) {
-    try { await settleUclEndOfSeason(); } catch (e) { console.warn('[UCL end] auto distribute failed', e.message); }
-  }
-
-  // Auto award for presets using programmable logic (after GW ends via API)
-  if (curF > 1) {
-    await autoAwardPresets("fpl", curF - 1);
-    await settleSponsoredAwards(curF - 1);
-  } else {
-    console.log('[AUTO] Pre-season, skipping award auto-settles');
-  }
-
-  // Auto settle preset beefs (using detailed per-team FPL picks data for the deadline round).
-  // Only runs for finished GWs (see sync timing). Beefs auto-resolve if they match presets.
-  // Pre-season guard: only for round >=1
-  if (curF > 1) {
-    await autoSettleBeefs(curF - 1);
-  } else {
-    console.log('[AUTO] Season not started (curF=1), skipping beef auto-settle');
-  }
-
-  if (curF >= 38) {
-    await settleEndOfSeasonH2HAndRunners();
-  }
+let settlementTail=Promise.resolve();
+async function autoSettleIfNeeded(comp="all", events=null) {
+  const task=settlementTail.then(async()=>{
+    const s=await loadStore();
+    if(comp!=="ucl") {
+      const official=events || (await safeFetchJSON(FPL_BASE+"/bootstrap-static/"))?.events;
+      if(official?.length) {
+        fplEvents=official;
+        for(const event of official.filter(e=>e.finished===true).sort((a,b)=>a.id-b.id)){
+          const round=Number(event.id);
+          if(!finalRoundScores(s,"fpl",round))continue;
+          await settleWeeklyPot("fpl",round,{events:official});
+          await autoSettleBeefs(round);
+        }
+        if(official.some(e=>e.id===38&&e.finished===true)&&finalRoundScores(s,"fpl",38))await settleEndOfSeasonH2HAndRunners();
+      }
+    }
+    if(comp!=="fpl"){
+      for(let md=1;md<=17;md++) if(finalRoundScores(s,"ucl",md))await settleWeeklyPot("ucl",md);
+      if(Array.from({length:17},(_,i)=>i+1).every(md=>finalRoundScores(s,"ucl",md)))await settleUclEndOfSeason();
+    }
+  });
+  settlementTail=task.catch(e=>console.error("[SETTLE] scan failed",e.message));
+  return task;
+}
+function nextOpenEvent(events=fplEvents) {
+  return events.filter(e=>!e.finished&&Date.parse(e.deadline_time)>Date.now()).sort((a,b)=>a.id-b.id)[0]||null;
+}
+function entryDeadlinePassed(round, savedDeadline) {
+  const deadline=Date.parse(fplEvents.find(e=>Number(e.id)===Number(round))?.deadline_time||savedDeadline||"");
+  return !Number.isFinite(deadline)||Date.now()>=deadline;
 }
 
 async function autoAwardPresets(comp, round) {
@@ -2907,10 +2913,15 @@ async function payWinnersForRound(comp, round) {
 
 // ============ SCORING & FINES (fines removed) ============
 
-async function syncFPL(roundsToSync = null) {
+let fplSyncInFlight=null;
+async function syncFPL(roundsToSync=null){
+  if(fplSyncInFlight)return fplSyncInFlight;
+  fplSyncInFlight=syncFPLInternal(roundsToSync).finally(()=>{fplSyncInFlight=null;});
+  return fplSyncInFlight;
+}
+async function syncFPLInternal(roundsToSync = null) {
   const s = await loadStore();
-  const current = s.settings.currentRound.fpl;
-  const rounds = roundsToSync || [current - 1, current].filter(r => r >= 1);
+  let current = s.settings.currentRound.fpl;
 
   const bootstrap = await safeFetchJSON(`${FPL_BASE}/bootstrap-static/`);
   if (!bootstrap || !bootstrap.events) {
@@ -2934,8 +2945,18 @@ async function syncFPL(roundsToSync = null) {
     }
   }
 
+  fplEvents=bootstrap.events;
+  current=Number(s.settings.currentRound.fpl)||current;
   const eventMap = {};
   bootstrap.events.forEach(ev => { eventMap[ev.id] = ev; });
+  const paid=getEligibleManagers("fpl");
+  const needRecovery=bootstrap.events.filter(e=>e.finished===true && paid.length &&
+    !(s.ledger||[]).some(l=>l.type==="weekly_win"&&l.competition==="fpl"&&Number(l.round)===e.id) &&
+    !finalRoundScores(s,"fpl",e.id)).map(e=>e.id);
+  // Recover at most two older rounds per pass; avoid unbounded sync work on free-tier.
+  const rounds=roundsToSync||[...new Set([current-1,current,...needRecovery.slice(0,2)])].filter(r=>r>=1&&r<=38);
+  const liveByRound=new Map();
+  for(const round of rounds)liveByRound.set(round,await safeFetchJSON(FPL_BASE+"/event/"+round+"/live/"));
 
   const eligible = getEligibleManagers("fpl");
 
@@ -2943,7 +2964,6 @@ async function syncFPL(roundsToSync = null) {
   let playerMap = {};
   let teamMap = {};
   try {
-    const bootstrap = await safeFetchJSON(`${FPL_BASE}/bootstrap-static/`);
     if (bootstrap) {
       if (bootstrap.teams) {
         bootstrap.teams.forEach(t => {
@@ -2986,7 +3006,7 @@ async function syncFPL(roundsToSync = null) {
           const eventFinished = !!(ev && ev.finished);
 
           // Always fetch live data for per-player breakdown (stats, bps etc). This is cheap and used for lineup viewer.
-          live = await safeFetchJSON(`${FPL_BASE}/event/${r}/live/`);
+          live = liveByRound.get(r);
 
           // For finished GWs: prefer entry_history.points (exact official FPL final, incl. autosubs + correct BB handling).
           // For ongoing (current): prefer our live compute from /live/ (responsive, matches what lineup viewer will sum from per-player data; avoids lag in entry_history).
@@ -3091,15 +3111,8 @@ async function syncFPL(roundsToSync = null) {
   // Live points now prioritize computeLive for !finished (responsive to FPL site during GW).
   // Finals + settle still use entry_history + bootstrap.finished guard. Reliable: no live used for payouts.
 
-  // Only auto-settle previous GW once FPL has marked it finished (scores final, usually next day 09:00 per FPL rules).
-  // This prevents settling on projections or before lockdown. Reduces need for admin intervention.
-  const prevRound = (currentEvent && currentEvent.id ? currentEvent.id - 1 : null);
-  const prevEv = prevRound ? eventMap[prevRound] : null;
-  if (prevEv && prevEv.finished) {
-    await autoSettleIfNeeded();
-  } else if (prevRound) {
-    console.log(`[SYNC FPL] GW${prevRound} not yet finished in FPL bootstrap — deferring auto settle (will catch on next sync/ping).`);
-  }
+  // Finality belongs to the event, not to its position relative to currentRound.
+  await autoSettleIfNeeded("fpl",bootstrap.events);
 
   await logEvent("sync_fpl_completed", { rounds, managers: s.managers.length });
   try { queueFplInformational(bootstrap.events); queueMonthlyWalletNotice(); } catch(e) { console.warn("[notifications] informational trigger skipped"); }
@@ -3223,6 +3236,7 @@ async function syncUCL(roundsToSync = null) {
   // Production: preserve manual-admin MD scores. Optional UCL_FANTASY_API_TEMPLATE only.
   const s = await loadStore();
   if (!UCL_TEMPLATE && !DEMO_MODE) {
+    await autoSettleIfNeeded("ucl");
     return { ok: true, skipped: true, reason: "no-public-ucl-fantasy-api" };
   }
   const current = s.settings.currentRound.ucl;
@@ -3325,7 +3339,7 @@ async function syncUCL(roundsToSync = null) {
 
   s.settings.lastSyncAt = nowISO();
   await persistStore();
-  await autoSettleIfNeeded();
+  await autoSettleIfNeeded("ucl");
   await logEvent("sync_ucl_completed", { rounds });
   return { ok: true };
 }
@@ -4850,7 +4864,7 @@ app.post("/api/admin/force-settle-round", async (req, res) => {
     // Simplified: call internal settle if available, else just log
     await settleWeeklyPot(comp, r, {explicitUclFinalize:comp==="ucl" && announceUclFinalized===true}); // existing settlement, opt-in notification
   } catch(e) {}
-  await autoSettleBeefs(r);
+  if(comp==="fpl" && (await safeFetchJSON(FPL_BASE+"/bootstrap-static/"))?.events?.some(e=>e.id===r&&e.finished===true))await autoSettleBeefs(r);
   await persistStore();
   res.json({ ok: true, round: r, comp, message: `Forced settle + auto beefs for ${comp} round ${r}. Check ledger and beefs.` });
 });
@@ -5179,8 +5193,9 @@ app.post("/api/admin/set-ucl-md-scores", async (req, res) => {
     }
     if (!allowed) return res.status(401).json({ error: "Unauthorized" });
   }
-  const { md, scores } = req.body || {}; // scores: { managerId: points }
-  if (!md || typeof scores !== 'object') return res.status(400).json({ error: 'md and scores required' });
+  const { md:rawMd, scores } = req.body || {}; // scores: { managerId: points }
+  const md=Number(rawMd);
+  if (!Number.isInteger(md)||md<1||md>17||!scores||typeof scores !== 'object'||Array.isArray(scores)) return res.status(400).json({ error: 'md and scores required' });
 
   const s = await loadStore();
   Object.entries(scores).forEach(([mgrId, pts]) => {
@@ -5193,7 +5208,8 @@ app.post("/api/admin/set-ucl-md-scores", async (req, res) => {
   writeAtomicCollection('scores', s.scores || []);
   writeAtomicSidecar(s);
   await persistStore();
-  res.json({ ok: true, message: `UCL MD${md} scores saved (manual). Use finalize/settle to pay winner.` });
+  await autoSettleIfNeeded("ucl");
+  res.json({ ok: true, message: `UCL MD${md} scores saved. Settlement runs when every paid manager has a final score.` });
 });
 
 // Admin chooses which UCL matchday the clubhouse shows. Does not settle or move money.
@@ -6744,7 +6760,6 @@ app.post("/api/sync/run", async (req, res) => {
   if (!comp || comp === "fpl") result = await syncFPL();
   if (comp === "ucl") result = await syncUCL();
 
-  await autoSettleIfNeeded();
   const s = await loadStore();
   res.json({ ok: true, result, lastSyncAt: s.settings.lastSyncAt, note: "Emergency hard sync only. Use sparingly." });
 });
@@ -6916,19 +6931,7 @@ app.post("/api/settle/run", async (req, res) => {
     }
   }
   const { comp } = req.body || {};
-  await autoSettleIfNeeded();
-  if (comp === "fpl" || !comp) await settleWeeklyPot("fpl", (await loadStore()).settings.currentRound.fpl);
-  if (comp === "ucl" || !comp) await settleWeeklyPot("ucl", (await loadStore()).settings.currentRound.ucl);
-
-  const curUcl = (await loadStore()).settings.currentRound.ucl;
-  if ((comp === "ucl" || !comp) && curUcl >= 17) {
-    try { await settleUclEndOfSeason(); } catch (e) {}
-  }
-
-  // End of season (or manual trigger) for H2H + runner ups
-  if (!comp || comp === 'season' || (await loadStore()).settings.currentRound.fpl >= 38) {
-    await settleEndOfSeasonH2HAndRunners();
-  }
+  await autoSettleIfNeeded(comp==="fpl"||comp==="ucl"?comp:"all");
 
   res.json({ ok: true, message: "Settlements processed, payouts initiated where possible. End-of-season awards run if applicable." });
 });
@@ -7217,7 +7220,6 @@ async function boot() {
       try {
         await syncFPL();
         await syncUCL();
-        await autoSettleIfNeeded();
       } catch (e) { console.error('[AUTO] initial sync error', e); }
     }, 10000);
 
@@ -7227,7 +7229,6 @@ async function boot() {
         console.log('[AUTO SYNC] Running periodic refresh and settle...');
         await syncFPL();
         await syncUCL();
-        await autoSettleIfNeeded();
       } catch (e) { console.error('[AUTO] periodic error', e); }
     }, 30 * 60 * 1000);
   }
