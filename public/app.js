@@ -1890,6 +1890,7 @@ function pastPredictionsHtml(active=false) {
       <div class="font-semibold mt-1">${escPred(p.title || 'Prediction')}</div>
       <div class="text-xs text-[#888] mt-0.5">Prize ₦${Number(p.prize || 0).toLocaleString()}${whenLabel ? ' · ' + whenLabel : ''} · ${votes.length} pick${votes.length === 1 ? '' : 's'}</div>
       <div class="text-sm mt-1 ${winners.length ? 'text-[#00ff85]' : 'text-[#ccc]'}">${result}</div>
+      ${active&&isCommissionerClient()?`<button onclick="adminEnterPredictionForManager('${escPred(p.id)}')" class="mt-2 px-3 py-2 bg-[#ffaa00] text-black font-bold rounded-xl text-xs">ENTER MISSING GW${escPred(p.round||'?')} PICKS</button>`:''}
       ${picks ? `<details class="mt-1" ${active?'open':''}><summary class="text-[11px] text-[#888] cursor-pointer">${active?'View submitted predictions':'Show picks'}</summary><div class="mt-1">${picks}</div></details>` : ''}
     </div>`;
   }).join('');
@@ -2301,55 +2302,54 @@ async function adminLockPrediction(id, lock) {
   }
 }
 
-async function adminEnterPredictionForManager() {
+async function adminEnterPredictionForManager(predictionId) {
   if (!isCommissionerClient()) return alert('Admin only');
-  const pred = (standingsData && standingsData.currentPrediction) || null;
-  if (!pred) return alert('Set this week\'s prediction first.');
-  if (pred.status === 'settled') return alert('Already settled.');
-  const mgrs = await loadAllManagersForAdmin();
-  if (!mgrs.length) return alert('No managers found.');
-  const voteById = {};
-  (pred.votes || []).forEach(v => { if (v.managerId) voteById[v.managerId] = v.text || ''; });
-  const options = Array.isArray(pred.options) ? pred.options.filter(Boolean) : [];
-  const rows = mgrs.map(m => {
-    const existing = voteById[m.id] || '';
-    const field = options.length
-      ? `<select class="pred-admin-text" data-mid="${escPred(m.id)}" style="flex:1;background:#f8f8f8;color:#111;border:1px solid #555;padding:6px 8px;border-radius:6px;">
-          <option value="">— pick —</option>
-          ${options.map(o => `<option value="${escPred(o)}" ${existing === o ? 'selected' : ''}>${escPred(o)}</option>`).join('')}
-        </select>`
-      : `<input class="pred-admin-text" data-mid="${escPred(m.id)}" value="${escPred(existing)}" placeholder="their prediction…" style="flex:1;background:#f8f8f8;color:#111;border:1px solid #555;padding:6px 8px;border-radius:6px;">`;
-    return `<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12px;">
-      <span style="width:180px;flex-shrink:0;">${escPred(m.displayName)}</span>
-      ${field}
-    </div>`;
-  }).join('');
-  const modal = openAdminSheet(`
-    <div style="font-weight:bold;font-size:15px;margin-bottom:4px;color:#00ff85;">Enter predictions — ${escPred(pred.title)}</div>
-    <div style="font-size:11px;color:#888;margin-bottom:8px;">All ${mgrs.length} managers. Fill any rows, SAVE. Form stays so you can keep editing. Blind for others until you lock.</div>
-    <div id="pred-admin-rows" style="max-height:420px;overflow:auto;">${rows}</div>
-    <div style="margin-top:12px;">
-      <button id="pred-admin-save" style="background:#00ff85;color:#111;padding:8px 14px;border-radius:6px;font-weight:700;margin-right:8px;">SAVE PICKS</button>
-      <button id="pred-admin-close" style="padding:8px 14px;border-radius:6px;border:1px solid #444;">CLOSE</button>
-      <span id="pred-admin-status" style="margin-left:8px;font-size:12px;color:#00ff85;"></span>
-    </div>
+  const data=await fetchJSON('/api/predictions');
+  const choices=(data.recent||[]).filter(p=>['open','locked'].includes(p.status)).sort((a,b)=>(Number(a.round)||0)-(Number(b.round)||0));
+  if(!choices.length)return alert('No unsettled prediction.');
+  const selected=choices.find(p=>p.id===predictionId)||choices.find(p=>p.status==='locked')||choices[0];
+  const mgrs=await loadAllManagersForAdmin();
+  if(!mgrs.length)return alert('No managers found.');
+  const modal=openAdminSheet(`
+    <div style="font-weight:bold;color:#00ff85;font-size:16px;margin-bottom:8px">COMMISSIONER — ENTER MANAGER PICKS</div>
+    <label>Gameweek <select id="pred-admin-round" style="width:100%;background:#111;padding:8px;margin:6px 0 12px">${choices.map(p=>`<option value="${escPred(p.id)}" ${p.id===selected.id?'selected':''}>GW${escPred(p.round||'?')} — ${escPred(p.status.toUpperCase())} — ${escPred(p.title)}</option>`).join('')}</select></label>
+    <div id="pred-admin-content"></div>
+    <button id="pred-admin-close" style="padding:8px 14px;border:1px solid #444;border-radius:6px;margin-top:10px">CLOSE</button>
   `);
-  modal.querySelector('#pred-admin-close').onclick = () => document.body.removeChild(modal);
-  modal.querySelector('#pred-admin-save').onclick = async () => {
-    const votes = Array.from(modal.querySelectorAll('.pred-admin-text')).map(inp => ({
-      managerId: inp.getAttribute('data-mid'),
-      text: inp.value.trim()
-    })).filter(v => v.managerId && v.text);
-    try {
-      const res = await fetchJSON(`/api/admin/prediction/${pred.id}/votes-bulk`, {
-        method: 'POST',
-        body: JSON.stringify({ votes })
-      });
-      modal.querySelector('#pred-admin-status').textContent = res.message || 'Saved.';
-      await loadStandings();
-      renderPredictionWeek();
-    } catch (e) { alert(e.message || 'Failed'); }
-  };
+  const select=modal.querySelector('#pred-admin-round'),content=modal.querySelector('#pred-admin-content');
+  modal.querySelector('#pred-admin-close').onclick=()=>modal.remove();
+  function render(){
+    const pred=choices.find(p=>p.id===select.value);
+    const late=!!pred.round&&Date.now()>=Date.parse(pred.deadlineAt);
+    const submitted=new Set((pred.votes||[]).map(v=>v.managerId));
+    const opts=pred.options||[],entities=pred.choices||[];
+    const rows=mgrs.filter(m=>!submitted.has(m.id)).map(m=>{
+      const field=opts.length?`<select class="pred-admin-text" data-mid="${escPred(m.id)}" style="flex:1;background:#f8f8f8;color:#111;padding:6px"><option value="">— pick —</option>${opts.map(o=>`<option value="${escPred(o)}">${escPred(o)}</option>`).join('')}</select>`:
+      `<input class="pred-admin-text" data-mid="${escPred(m.id)}" ${entities.length?'list="pred-admin-entities"':''} placeholder="Exact answer" style="flex:1;min-width:0;background:#f8f8f8;color:#111;padding:6px;border-radius:6px">`;
+      return `<div style="display:flex;gap:8px;align-items:center;margin:6px 0;font-size:12px"><span style="width:145px;flex-shrink:0">${escPred(m.displayName)}</span>${field}</div>`;
+    }).join('');
+    content.innerHTML=`<div style="font-weight:bold;margin-bottom:6px">GW${escPred(pred.round||'?')} — ${escPred(pred.title)}</div>
+      <div style="font-size:12px;color:#aaa;margin-bottom:8px">${submitted.size} existing entries protected. Enter missing picks only.</div>
+      ${late?`<div style="border:1px solid #ffaa00;padding:10px;margin-bottom:10px;border-radius:8px"><label><input type="checkbox" id="pred-late-approval"> Approve these late entries for the prize before first kickoff</label><input id="pred-late-reason" placeholder="Commissioner reason for approval" style="width:100%;background:#222;margin-top:8px;padding:6px"></div>`:''}
+      <datalist id="pred-admin-entities">${entities.map(x=>`<option value="${escPred(x.label)}"></option>`).join('')}</datalist>
+      <div style="max-height:370px;overflow:auto">${rows||'All managers already entered.'}</div>
+      <button id="pred-admin-save" style="background:#00ff85;color:#111;padding:8px 14px;border-radius:6px;font-weight:700;margin-top:10px">SAVE GW${escPred(pred.round||'?')} PICKS</button><div id="pred-admin-status" style="margin-top:8px;font-size:12px"></div>`;
+    content.querySelector('#pred-admin-save').onclick=async()=>{
+      const votes=Array.from(content.querySelectorAll('.pred-admin-text')).map(inp=>({managerId:inp.dataset.mid,text:inp.value.trim()})).filter(v=>v.text);
+      if(!votes.length)return alert('Enter at least one missing pick.');
+      const approveLate=content.querySelector('#pred-late-approval')?.checked===true,lateReason=content.querySelector('#pred-late-reason')?.value.trim()||'';
+      if(late&&(!approveLate||!lateReason))return alert('Confirm commissioner approval and enter a reason.');
+      const button=content.querySelector('#pred-admin-save');button.disabled=true;
+      try{
+        const res=await fetchJSON('/api/admin/prediction/'+encodeURIComponent(pred.id)+'/votes-bulk',{method:'POST',body:JSON.stringify({votes,approveLate,lateReason})});
+        if(res.prediction)Object.assign(pred,res.prediction);
+        const errors=(res.results||[]).filter(x=>x.status!=='saved').map(x=>(mgrs.find(m=>m.id===x.managerId)?.displayName||'Manager')+': '+x.error);
+        render();content.querySelector('#pred-admin-status').textContent=[res.message,...errors].join(' | ');
+        await loadStandings();renderPredictionWeek();
+      }catch(e){alert(e.message||'Failed');button.disabled=false;}
+    };
+  }
+  select.onchange=render;render();
 }
 
 async function adminReconstructBeef() {
