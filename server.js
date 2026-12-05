@@ -5695,7 +5695,7 @@ app.post("/api/admin/prediction/:id/vote-for", async (req, res) => {
   const s = await loadStore();
   const pred = getPredictionsList(s).find(p => p.id === req.params.id);
   if (!pred) return res.status(404).json({ error: "Prediction not found" });
-  if (pred.status === "settled") return res.status(400).json({ error: "Already settled" });
+  if (["settled","superseded"].includes(pred.status)) return res.status(400).json({ error: "Prediction is settled or superseded" });
   const who = (s.managers || []).find(m => m.id === managerId);
   if (!who) return res.status(404).json({ error: "Manager not found" });
   const optsFor = parsePredictionOptions(pred.options);
@@ -5724,7 +5724,7 @@ app.post("/api/admin/prediction/:id/votes-bulk", async (req, res) => {
   const s = await loadStore();
   const pred = getPredictionsList(s).find(p => p.id === req.params.id);
   if (!pred) return res.status(404).json({ error: "Prediction not found" });
-  if (pred.status === "settled") return res.status(400).json({ error: "Already settled" });
+  if (["settled","superseded"].includes(pred.status)) return res.status(400).json({ error: "Prediction is settled or superseded" });
   pred.votes = pred.votes || [];
   let n = 0;
   votes.forEach(v => {
@@ -5796,7 +5796,7 @@ app.post("/api/admin/prediction/:id/lock", async (req, res) => {
   const s = await loadStore();
   const pred = getPredictionsList(s).find(p => p.id === req.params.id);
   if (!pred) return res.status(404).json({ error: "Prediction not found" });
-  if (pred.status === "settled") return res.status(400).json({ error: "Already settled" });
+  if (["settled","superseded"].includes(pred.status)) return res.status(400).json({ error: "Prediction is settled or superseded" });
   pred.status = "locked";
   pred.lockedAt = nowISO();
   await persistStore();
@@ -5809,7 +5809,7 @@ app.post("/api/admin/prediction/:id/unlock", async (req, res) => {
   const s = await loadStore();
   const pred = getPredictionsList(s).find(p => p.id === req.params.id);
   if (!pred) return res.status(404).json({ error: "Prediction not found" });
-  if (pred.status === "settled") return res.status(400).json({ error: "Already settled" });
+  if (["settled","superseded"].includes(pred.status)) return res.status(400).json({ error: "Prediction is settled or superseded" });
   if(pred.round&&entryDeadlinePassed(pred.round,pred.deadlineAt))return res.status(400).json({error:"Official deadline passed; cannot reopen."});
   pred.status = "open";
   pred.lockedAt = null;
@@ -5823,7 +5823,7 @@ app.post("/api/admin/prediction/:id/settle", async (req, res) => {
   const s = await loadStore();
   const pred = getPredictionsList(s).find(p => p.id === req.params.id);
   if (!pred) return res.status(404).json({ error: "Prediction not found" });
-  if (pred.status === "settled") return res.status(400).json({ error: "Already settled" });
+  if (["settled","superseded"].includes(pred.status)) return res.status(400).json({ error: "Prediction is settled or superseded" });
   const unique = [...new Set(winnerIds)];
   const pot = Math.max(0, Math.floor(Number(pred.prize) || 0));
   const share = unique.length ? Math.floor(pot / unique.length) : 0;
