@@ -2898,6 +2898,7 @@ async function buildOpenPrediction(s,event){
   const fixtures=await safeFetchJSON(FPL_BASE+"/fixtures/?event="+round);
   const teams=boot.teams,players=boot.elements.filter(p=>p.id&&p.web_name&&p.team&&p.element_type);
   const paid=paidNoticeManagers(s,"fpl");
+  if(paid.length<2)return null; // never create a question from an empty/recovery-only store
   const names=new Map(teams.map(t=>[t.id,t.name]));
   const recent=getPredictionsList(s).filter(p=>p.round<round).sort((a,b)=>b.round-a.round).slice(0,4).map(p=>p.metric);
   for(let i=0;i<OPEN_PREDICTION_BANK.length;i++){
