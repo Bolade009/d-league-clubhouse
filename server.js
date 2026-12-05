@@ -2954,7 +2954,7 @@ async function createTransferRecipient(mgr) {
   });
 }
 
-async function initiateTransfer(managerId, amount, reason) {
+async function initiateTransfer(managerId, amount, reason, suppliedReference) {
   const mgr = getManagerById(managerId);
   if (!mgr || amount <= 0 || !PAYSTACK_SECRET) {
     await logEvent("transfer_skipped", { managerId, amount });
@@ -2965,7 +2965,7 @@ async function initiateTransfer(managerId, amount, reason) {
     await logEvent("transfer_no_recipient", { managerId });
     return { success: false, reason: "no recipient" };
   }
-  const reference = `DL-PAYOUT-${Date.now()}-${managerId.slice(-6)}`;
+  const reference = suppliedReference||`DL-PAYOUT-${Date.now()}-${managerId.slice(-6)}`;
   const postData = JSON.stringify({
     source: "balance",
     amount: Math.floor(amount * 100),
@@ -2991,10 +2991,11 @@ async function initiateTransfer(managerId, amount, reason) {
           const body = JSON.parse(data);
           logEvent("transfer_initiated", { managerId, amount, reference, status: body.status });
           resolve({ success: !!body.status, data: body.data, reference });
-        } catch { resolve({ success: false }); }
+        } catch { resolve({ success:false,uncertain:true,reference }); }
       });
     });
-    req.on("error", () => resolve({ success: false }));
+    req.on("error", () => resolve({ success:false,uncertain:true,reference }));
+    req.setTimeout(12000,()=>req.destroy(new Error("Transfer timeout")));
     req.write(postData);
     req.end();
   });
@@ -5036,7 +5037,9 @@ app.post("/api/admin/confirm-payout", async (req, res) => {
     (l.type === "payout_requested" || l.type === "payout_completed" || l.type === "payout_confirmed")
   );
 
+  if(payoutEntry?.transferStatus==="pending")return res.status(409).json({error:"Verify the pending Paystack transfer before manual payout; do not double pay."});
   if (payoutEntry) {
+    payoutEntry.transferStatus="manual-confirmed";
     payoutEntry.note = `Payout confirmed by admin — manual bank transfer completed.`;
     payoutEntry.type = "payout_confirmed";
     payoutEntry.confirmedAt = nowISO();
@@ -5058,14 +5061,10 @@ app.post("/api/admin/confirm-payout", async (req, res) => {
   writeAtomicCollection('ledger', s.ledger);
   await persistStore();
 
-  // Notify the manager
-  const mgr = s.managers.find(m => m.id === managerId);
-  if (mgr && mgr.email) {
-    const mgrText = `Your payout request for ₦${amount} has been confirmed by admin (after auto Paystack attempt failed). The manual bank transfer has been processed. Check your ledger.`;
-    await sendEmail(mgr.email, `D League Payout Confirmed - ₦${amount}`, mgrText);
-  }
+  const mgr=s.managers.find(m=>m.id===managerId);
+  await queueAdminEvent("withdrawal-manual:"+(payoutEntry?.id||managerId+":"+amt),"DLeague | Manual withdrawal confirmed",["Manager: "+(mgr?.displayName||managerId),"Amount: "+notificationMoney(amt),"Ledger updated without double debit."],true);
 
-  res.json({ ok: true, message: "Manual payout confirmed (fallback path). Ledger entry updated (no double debit). Manager notified by email." });
+  res.json({ ok: true, message: "Manual payout confirmed (fallback path). Ledger entry updated (no double debit). Admin notified." });
 });
 
 // Admin cancel challenge
@@ -5658,85 +5657,58 @@ app.post("/api/admin/prediction/:id/settle", async (req, res) => {
 });
 
 // Manager requests payout from wallet to their bank (Paystack transfer)
-app.post("/api/wallet/request-payout", async (req, res) => {
-  const { amount, fee: clientFee } = req.body || {};
-  const mgr = getAuthenticatedManager(req);
-  if (!mgr) return res.status(401).json({ error: "Login required" });
-
-  const balance = getWalletBalance(mgr.id);
-  const amountToBank = Math.min(Number(amount) || 0, balance);
-  if (amountToBank <= 0) return res.status(400).json({ error: "Invalid amount or insufficient balance" });
-  const fee = clientFee || (amountToBank >= 5000 ? 150 : 50);
-  const totalDebit = amountToBank + fee;
-  if (totalDebit > balance) return res.status(400).json({ error: `Insufficient balance for ₦${amountToBank} + ₦${fee} fee` });
-  if (!mgr.payoutDetails) return res.status(400).json({ error: "No bank details saved. Update profile first." });
-
-  // DEFAULT: Attempt auto Paystack payout (you receive amountToBank after fee deducted)
-  const transferResult = await initiateTransfer(mgr.id, amountToBank, "Wallet withdrawal");
-
-  const s = await loadStore();
-  let entryType = "payout_requested";
-  let note = `Payout to bank requested`;
-
-  // Determine real outcome: Paystack /transfer returns {status: true, data: {status: 'success'|'pending'|'failed', ...}}
-  // Treat 'success' or initial 'pending' (queued from our balance) as initiated-ok for auto-complete record.
-  // Only failures (explicit error, !status, or data.status==='failed') go to manual fallback path.
-  let autoSucceeded = false;
-  if (transferResult && transferResult.success) {
-    const d = transferResult.data || {};
-    const ps = (d.status || '').toLowerCase();
-    if (ps === 'success' || ps === 'pending' || ps === '') {
-      autoSucceeded = true;
-    }
-  }
-
-  if (autoSucceeded) {
-    entryType = "payout_completed";
-    note = `Auto Paystack payout to bank successful`;
-  } else {
-    note = `Auto Paystack payout FAILED or pending. Admin notified for manual handling.`;
-    // Notify admin only on failure/pending
-    const adminText = `PAYOUT AUTO FAILED (manual is fallback option only)\n\nManager: ${mgr.displayName} (${mgr.email})\nAmount: ₦${amountToBank}\nBank details: ${mgr.payoutDetails || 'not set'}\n\nTransfer result: ${JSON.stringify(transferResult)}\n\nOpen admin cockpit → see in RECENT PAYOUTS + PENDING box. Do real bank transfer (or Paystack manual), then click CONFIRM MANUAL to flip the ledger entry (no double debit). Success autos are already recorded as payout_completed.`;
-    await sendEmail(ADMIN_EMAIL, `D League Payout AUTO FAILED: ${mgr.displayName} - ₦${amountToBank}`, adminText);
-  }
-
-  const noticePayoutId = generateId("ldg");
-  s.ledger.push({
-    id: noticePayoutId,
-    type: entryType,
-    managerId: mgr.id,
-    amount: -totalDebit,
-    note: note + (fee > 0 ? ` (fee ₦${fee} deducted)` : ''),
-    at: nowISO(),
-    payoutDetails: mgr.payoutDetails,
-    transferResult,
-    fee
-  });
+const withdrawalInFlight=new Set();
+function transferStatus(result){
+  if(result?.uncertain)return "pending";
+  const status=String(result?.data?.status||"").toLowerCase();
+  if(result?.success&&status==="success")return "success";
+  if(!result?.success||["failed","reversed","abandoned","rejected"].includes(status))return "failed";
+  return "pending";
+}
+async function recordWithdrawalStatus(entry,status,manager,detail=""){
+  if(entry.transferStatus==="success"&&status==="pending")return;
+  if(entry.transferStatus==="failed"&&status==="pending")return;
+  if(entry.transferStatus==="reversed"&&status!=="reversed")return;
+  entry.transferStatus=status;
+  entry.type=status==="success"?"payout_completed":"payout_requested";
+  entry.note=status==="success"?"Verified Paystack withdrawal successful":status==="pending"?"Paystack withdrawal pending verification — DO NOT pay manually":status==="reversed"?"Paystack withdrawal reversed — admin review required":"Paystack withdrawal failed — admin review required";
+  entry.transferUpdatedAt=nowISO();
   await persistStore();
-
-  if (process.env.DLEAGUE_BRANDED_EMAIL === "true") {
-    let entry;
-    try { entry = notificationSnapshot()?.ledger.find(l=>l.id===noticePayoutId); } catch(e) { console.warn("[notifications] payout acknowledgement skipped"); }
-    if(entry?.managerId===mgr.id && ["payout_requested","payout_completed"].includes(entry.type)) {
-      // Acknowledge the request only; Paystack pending is not proof of bank delivery.
-      const subject = "DLeague | Payout request received";
-      const text = "Hello "+mgr.displayName+",\n\nYour payout request for "+notificationMoney(amountToBank)+" has been recorded. Check your wallet and bank for the final transfer status.";
-      void sendEmail(mgr.email,subject,text).catch(()=>{});
+  await queueAdminEvent("withdrawal:"+entry.id+":"+status,"DLeague | Withdrawal "+status,["Manager: "+(manager?.displayName||entry.managerId),"Bank amount: "+notificationMoney(entry.bankAmount||Math.abs(entry.amount||0)),"Reference: "+(entry.transferReference||entry.id),entry.note,detail].filter(Boolean),true);
+}
+app.post("/api/wallet/request-payout", async (req, res) => {
+  const mgr=getAuthenticatedManager(req);
+  if(!mgr)return res.status(401).json({error:"Login required"});
+  if(withdrawalInFlight.has(mgr.id))return res.status(409).json({error:"A withdrawal is already being processed."});
+  withdrawalInFlight.add(mgr.id);
+  try{
+    const amountToBank=Number(req.body?.amount),clientFee=Number(req.body?.fee);
+    const gross=amountToBank+clientFee;
+    const fee=gross>=5000?150:50;
+    const fail=async(error)=>{
+      await queueAdminEvent("withdrawal-rejected:"+generateId("attempt"),"DLeague | Withdrawal rejected",["Manager: "+mgr.displayName,"Requested amount: "+(Number.isFinite(amountToBank)?notificationMoney(amountToBank):"invalid"),error]);
+      return res.status(400).json({error});
+    };
+    if(!Number.isFinite(amountToBank)||amountToBank<=0||!Number.isFinite(gross)||clientFee!==fee)return fail("Invalid withdrawal amount or fee.");
+    const s=await loadStore();
+    if(gross>getWalletBalance(mgr.id))return fail("Insufficient wallet balance.");
+    if(!mgr.payoutDetails)return fail("No bank details saved.");
+    if((s.ledger||[]).some(l=>l.managerId===mgr.id&&l.type==="payout_requested"&&l.transferStatus==="pending"))return fail("A previous transfer is awaiting provider confirmation.");
+    const id=generateId("ldg"),reference="DL-PAYOUT-"+crypto.randomBytes(12).toString("hex");
+    const entry={id,type:"payout_requested",managerId:mgr.id,amount:-gross,bankAmount:amountToBank,fee,transferReference:reference,transferStatus:"pending",note:"Withdrawal reserved before Paystack request — pending",at:nowISO(),payoutDetails:mgr.payoutDetails};
+    s.ledger.push(entry);
+    await persistStore();
+    if(!db||!JSON.parse(db.prepare("SELECT value FROM store WHERE key = 'ledger'").get()?.value||"[]").some(l=>l.id===id)){
+      return res.status(503).json({error:"Withdrawal reserve not persisted. No bank transfer initiated; contact admin."});
     }
-  }
-  const message = autoSucceeded
-    ? `Payout requested and auto-completed via Paystack. You receive ₦${amountToBank} (fee ₦${fee} deducted from wallet). Check your bank and ledger.`
-    : "Payout requested. Auto attempt failed — admin has been notified and can handle manually.";
-
-  res.json({ 
-    ok: true, 
-    requested: amountToBank, 
-    fee,
-    totalDeducted: totalDebit,
-    newBalance: getWalletBalance(mgr.id), 
-    transfer: transferResult,
-    message
-  });
+    await queueAdminEvent("withdrawal:"+id+":requested","DLeague | Withdrawal requested",["Manager: "+mgr.displayName,"Bank amount: "+notificationMoney(amountToBank),"Reference: "+reference,"Wallet debit reserved; provider confirmation pending."],true);
+    const result=await initiateTransfer(mgr.id,amountToBank,"Wallet withdrawal",reference);
+    const current=(await loadStore()).ledger.find(l=>l.id===id)||entry;
+    if(current.transferStatus==="pending")await recordWithdrawalStatus(current,transferStatus(result),mgr);
+    const status=current.transferStatus;
+    return res.json({ok:true,requested:amountToBank,fee,totalDeducted:gross,newBalance:getWalletBalance(mgr.id),status,message:status==="success"?"Withdrawal successful. Check your bank.":status==="pending"?"Withdrawal pending Paystack verification. Do not submit again.":"Withdrawal failed; admin has been notified for review."});
+  }catch(e){console.error("[withdrawal]",String(e.message).slice(0,150));return res.status(503).json({error:"Withdrawal could not be confirmed. Check the wallet and contact admin before retrying."});}
+  finally{withdrawalInFlight.delete(mgr.id);}
 });
 
 // Proxy list of Nigerian banks from Paystack (for accurate codes in local forms)
@@ -5900,12 +5872,13 @@ app.post("/api/beef/propose", async (req, res) => {
   if (!opponentIds || !category || !stake) return res.status(400).json({ error: "opponentIds, category, stake required" });
 
   const s = await loadStore();
-  const opponentList = Array.isArray(opponentIds) ? opponentIds : [opponentIds];
+  const opponentList=[...new Set(Array.isArray(opponentIds)?opponentIds:[opponentIds])].filter(id=>id!==mgr.id&&getEligibleManagers("fpl").some(m=>m.id===id));
+  if(!opponentList.length)return res.status(400).json({error:"Choose an eligible opponent."});
   const currentGW = (s.settings.currentRound && s.settings.currentRound.fpl) || null;
   if(!fplEvents.length)fplEvents=(await safeFetchJSON(FPL_BASE+"/bootstrap-static/"))?.events||[];
   const target=joinDeadline?fplEvents.find(e=>e.id===Number(joinDeadline)):nextOpenEvent();
   if(!target||entryDeadlinePassed(target.id,target.deadline_time))return res.status(400).json({error:"Choose an upcoming gameweek before its official deadline."});
-  if(!Number.isFinite(Number(stake))||Number(stake)<=0||!isFullyPaidFor(mgr,"fpl"))return res.status(400).json({error:"Valid stake and paid FPL membership required."});
+  if(!Number.isSafeInteger(Number(stake))||Number(stake)<=0||!isFullyPaidFor(mgr,"fpl"))return res.status(400).json({error:"Valid stake and paid FPL membership required."});
   if(paidFromWallet&&getWalletBalance(mgr.id)<Number(stake))return res.status(400).json({error:"Insufficient wallet funds."});
   const beef = {
     id: generateId("beef"),
@@ -5957,7 +5930,7 @@ app.post("/api/beef/propose", async (req, res) => {
   await persistStore();
 
   const names=beef.opponentIds.map(id=>s.managers.find(m=>m.id===id)?.displayName||"Manager").join(", ");
-  queueCommunityNotice("beef-created:"+beef.id,"New beef: "+beef.category,[beef.proposerName+" challenged "+names+".","Stake: "+notificationMoney(beef.stake)+" | GW"+beef.joinDeadline,"Join before the official FPL deadline. Log in, open the challenge and pay your stake."],"#beef="+encodeURIComponent(beef.id));
+  queueCommunityNotice("beef-created:"+beef.id,"New beef: "+beef.category,[beef.proposerName+" challenged "+names+".","Stake: "+notificationMoney(beef.stake)+" | GW"+beef.joinDeadline,"Join before the official FPL deadline. Log in, open the challenge and pay your stake."],"/?beef="+encodeURIComponent(beef.id));
 
   res.json({ ok: true, beef });
 });
@@ -6720,6 +6693,33 @@ app.post("/api/payments/initiate", async (req, res) => {
   }
 });
 
+let lastPaymentVerify=0;
+async function verifyPendingPayments(){
+  if(DEMO_MODE||!PAYSTACK_SECRET||Date.now()-lastPaymentVerify<15*60000)return;
+  lastPaymentVerify=Date.now();
+  const s=await loadStore();
+  const candidates=(s.payments||[]).filter(p=>p.status==="pending"&&p.reference&&Date.parse(p.initiatedAt)>Date.now()-7*86400000).sort((a,b)=>(Date.parse(a.lastVerifiedAt)||0)-(Date.parse(b.lastVerifiedAt)||0)).slice(0,12);
+  for(const p of candidates){
+    p.lastVerifiedAt=nowISO();
+    const data=(await safeFetchJSON("https://api.paystack.co/transaction/verify/"+encodeURIComponent(p.reference),6000,{Authorization:"Bearer "+PAYSTACK_SECRET}))?.data;
+    if(!data||p.status==="confirmed"||data.reference!==p.reference)continue;
+    const expected=p.type?Number(p.amount):Number(COMPETITIONS[p.competition]?.seasonFee);
+    if(data.status==="success"&&Number(data.amount)===Math.round(expected*100)&&(!data.currency||data.currency==="NGN")){
+      const confirmed=await confirmPayment(p.managerId,p.competition,p.reference,expected,data);
+      await queueAdminEvent("deposit-success:"+p.reference,"DLeague | Deposit successful",["Manager: "+(getManagerById(p.managerId)?.displayName||p.managerId),"Amount: "+notificationMoney(expected),"Reference: "+p.reference,confirmed.disposition?"Disposition: "+confirmed.disposition:"Verified with Paystack."]);
+    }else if(["failed","abandoned","reversed"].includes(data.status)){
+      p.status="failed";await persistStore();
+      await queueAdminEvent("deposit-failed:"+p.reference,"DLeague | Deposit "+data.status,["Manager: "+(getManagerById(p.managerId)?.displayName||p.managerId),"Amount: "+notificationMoney(p.amount),"Reference: "+p.reference]);
+    }
+  }
+  const withdrawals=(s.ledger||[]).filter(l=>l.type==="payout_requested"&&l.transferReference&&l.transferStatus==="pending").sort((a,b)=>(Date.parse(a.lastVerifiedAt)||0)-(Date.parse(b.lastVerifiedAt)||0)).slice(0,8);
+  for(const entry of withdrawals){
+    entry.lastVerifiedAt=nowISO();
+    const data=(await safeFetchJSON("https://api.paystack.co/transfer/verify/"+encodeURIComponent(entry.transferReference),6000,{Authorization:"Bearer "+PAYSTACK_SECRET}))?.data;
+    if(data?.reference===entry.transferReference&&Number(data.amount)===Math.round(Number(entry.bankAmount)*100)&&["success","failed","reversed"].includes(data.status)&&entry.transferStatus==="pending")await recordWithdrawalStatus(entry,data.status,getManagerById(entry.managerId));
+  }
+  if(candidates.length||withdrawals.length)await persistStore();
+}
 async function fetchPaystackInit(reference, amount, mgr, competition) {
   return new Promise((resolve, reject) => {
     const postData = JSON.stringify({
@@ -6820,6 +6820,13 @@ app.post("/api/paystack/webhook", async (req, res) => {
     }
   }
 
+  if(["transfer.success","transfer.failed","transfer.reversed"].includes(event?.event)&&event.data?.reference){
+    const s=await loadStore(),entry=(s.ledger||[]).find(l=>l.transferReference===event.data.reference&&["payout_requested","payout_completed"].includes(l.type));
+    if(entry&&Number(event.data.amount)===Math.round(Number(entry.bankAmount)*100)){
+      const status=event.event.split(".")[1];
+      if(status!==entry.transferStatus)await recordWithdrawalStatus(entry,status,getManagerById(entry.managerId));
+    }
+  }
   if(event?.event==="charge.failed"&&event.data?.reference){const p=(await loadStore()).payments.find(p=>p.reference===event.data.reference);if(p&&p.status!=="confirmed"){p.status="failed";await persistStore();await queueAdminEvent("deposit-failed:"+p.reference,"DLeague | Deposit failed",["Manager: "+(getManagerById(p.managerId)?.displayName||p.managerId),"Reference: "+p.reference,"Amount: "+notificationMoney(p.amount)]);}}
   res.status(200).send("OK");
 });
@@ -7312,6 +7319,7 @@ async function boot() {
       try {
         await syncFPL();
         await syncUCL();
+        await verifyPendingPayments();
         await drainAdminMail();
       } catch (e) { console.error('[AUTO] initial sync error', e); }
     }, 10000);
@@ -7322,6 +7330,7 @@ async function boot() {
         console.log('[AUTO SYNC] Running periodic refresh and settle...');
         await syncFPL();
         await syncUCL();
+        await verifyPendingPayments();
         await drainAdminMail();
       } catch (e) { console.error('[AUTO] periodic error', e); }
     }, 30 * 60 * 1000);
