@@ -223,7 +223,7 @@ function queueCompetitionNotice(job) {
     let scores = [];
     let comp = job.comp || "fpl";
     const emailDone=!emailEnabled||eligible(comp).every(m=>noticeAlreadySent("dleague-"+crypto.createHash("sha256").update([s.settings.seasonName,job.kind,job.key,String(m.email||"").trim().toLowerCase()].join("|")).digest("hex"),s));
-    if(job.kind==="round"&&emailDone&&(!wa||whatsappAlreadyHandled(s,"round:"+job.key,wa)))return;
+    if(job.kind==="round"&&emailDone&&(!wa||entries.some(l=>!Number.isFinite(Date.parse(l.at))||Date.parse(l.at)<wa.from)||whatsappAlreadyHandled(s,"round:"+job.key,wa)))return;
     let label = job.label;
     let h2hResults=new Map(),nextDeadline=null,weeklyExtras=null;
     if (job.kind==="season") {
