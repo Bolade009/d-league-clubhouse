@@ -322,6 +322,7 @@ function queueCompetitionNotice(job) {
         else lines.push("No completed official H2H pairing recorded for you.");
         lines.push(...weeklyExtras.linesFor(m.id));
         if(nextDeadline)lines.push("Next deadline — GW"+nextDeadline.id+": "+new Date(nextDeadline.deadline_time).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"})+".");
+        lines.push(...upcomingPredictionReminder(s,nextDeadline,m.id));
       }
       if(won) stats.push(["PRIZE CREDITED",notificationMoney(totals.get(m.id))]);
       const subject = won ? "🏆 DLeague | "+label+" — Winner" : "DLeague | "+label+" — Official results";
@@ -375,6 +376,15 @@ function weeklyResultDetails(s,round){
     }
     return lines;
   }};
+}
+// Add a personalized reminder to the existing settlement email, not another send.
+function upcomingPredictionReminder(s,nextDeadline,managerId,now=Date.now()){
+  if(!nextDeadline||!Number.isFinite(Date.parse(nextDeadline.deadline_time))||Date.parse(nextDeadline.deadline_time)<=now)return [];
+  const p=(s.settings.predictions||[]).find(x=>Number(x.round)===Number(nextDeadline.id)&&x.status==="open"&&Date.parse(x.deadlineAt)>now);
+  if(!p)return [];
+  const submitted=(p.votes||[]).some(v=>v.managerId===managerId);
+  const deadline=new Date(Math.min(Date.parse(nextDeadline.deadline_time),Date.parse(p.deadlineAt))).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"});
+  return ["NEXT GAMEWEEK — GW"+p.round+" PREDICTION IS OPEN",p.title,"Prize: "+notificationMoney(p.prize)+". Entries close: "+deadline+".",submitted?"Your prediction is already recorded. No action needed unless you want to update it before the deadline.":"You have not entered yet. Submit your exact answer before the official deadline: "+clubhouseLink("/?prediction=1#prediction-week")];
 }
 function queuePredictionLaunch(pred){
   if(!pred?.id||!pred.round||pred.status!=="open"||entryDeadlinePassed(pred.round,pred.deadlineAt))return;
@@ -3071,7 +3081,7 @@ async function settleAutomaticPredictions(s,round){
     else continue;
     const audience=[...new Set((pred.votes||[]).map(v=>v.managerId))];
     const eligible=new Set(rows.map(r=>r.managerId));
-    const winners=[...new Set((pred.votes||[]).filter(v=>eligible.has(v.managerId)&&(answers?answers.includes(v.text):v.text===answer)&&Date.parse(v.at)<Date.parse(pred.deadlineAt)).map(v=>v.managerId))].sort();
+    const winners=[...new Set((pred.votes||[]).filter(v=>eligible.has(v.managerId)&&(answers?answers.includes(v.text):v.text===answer)&&predictionVoteEligible(pred,v)).map(v=>v.managerId))].sort();
     if((s.ledger||[]).some(l=>l.predictionId===pred.id)){console.warn("[PREDICTION] ledger already exists "+pred.id);continue;}
     const prize=Math.max(0,Math.floor(Number(pred.prize)||0));
     pred.winners=winners.map((id,i)=>{
@@ -5749,73 +5759,61 @@ app.post("/api/predictions/:id/vote", async (req, res) => {
   res.json({ ok: true, prediction: predictionForViewer(pred, mgr.id), message: "Prediction saved." });
 });
 
-// Admin records/restores a manager's prediction (lost entries after a wipe). Works while open or locked, not after settle.
-app.post("/api/admin/prediction/:id/vote-for", async (req, res) => {
-  if (!isAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
-  const managerId = (req.body && req.body.managerId) || '';
-  let text = String((req.body && (req.body.text || req.body.option)) || '').trim();
-  if (!managerId || !text) return res.status(400).json({ error: "managerId and text required" });
-  const s = await loadStore();
-  const pred = getPredictionsList(s).find(p => p.id === req.params.id);
-  if (!pred) return res.status(404).json({ error: "Prediction not found" });
-  if (["settled","superseded"].includes(pred.status)) return res.status(400).json({ error: "Prediction is settled or superseded" });
-  const who = (s.managers || []).find(m => m.id === managerId);
-  if (!who) return res.status(404).json({ error: "Manager not found" });
-  const optsFor = parsePredictionOptions(pred.options);
-  if (optsFor.length) {
-    const match = optsFor.find(o => o.toLowerCase() === text.toLowerCase());
-    if (!match) return res.status(400).json({ error: "Pick one of the listed options" });
-    text = match;
+// Commissioner entry exception. Public deadlines are unchanged. Never overwrite a
+// submitted pick, backdate an entry, or admit a new late pick after first kickoff.
+function predictionVoteEligible(pred,v){
+  const at=Date.parse(v.at),deadline=Date.parse(pred.deadlineAt);
+  if(!Number.isFinite(at)||!Number.isFinite(deadline))return false;
+  if(at<deadline)return true;
+  const kickoff=Date.parse(v.adminLateKickoffAt);
+  return v.enteredByAdmin===true&&v.adminLateApproved===true&&Number.isFinite(kickoff)&&at<kickoff&&typeof v.adminLateReason==="string"&&v.adminLateReason.trim().length>0;
+}
+async function recordCommissionerPredictions(req,res,single=false){
+  if(!isAdminRequest(req))return res.status(401).json({error:"Unauthorized"});
+  const s=await loadStore(),pred=getPredictionsList(s).find(p=>p.id===req.params.id);
+  if(!pred)return res.status(404).json({error:"Prediction not found"});
+  if(!["open","locked"].includes(pred.status))return res.status(400).json({error:"Prediction is settled or superseded"});
+  const inputs=single?[req.body||{}]:req.body?.votes;
+  if(!Array.isArray(inputs)||!inputs.length||inputs.length>100)return res.status(400).json({error:"Enter 1–100 manager picks"});
+  const late=!!pred.round&&entryDeadlinePassed(pred.round,pred.deadlineAt);
+  let kickoffAt=null,reason="";
+  if(late){
+    reason=String(req.body?.lateReason||"").trim().slice(0,500);
+    if(req.body?.approveLate!==true||!reason)return res.status(400).json({error:"Explicit commissioner late-entry approval and reason required"});
+    const fixtures=await safeFetchJSON(FPL_BASE+"/fixtures/?event="+Number(pred.round));
+    if(!Array.isArray(fixtures)||!fixtures.length||fixtures.some(f=>Number(f.event)!==Number(pred.round)||!Number.isFinite(Date.parse(f.kickoff_time))||f.started===true||f.finished===true||f.finished_provisional===true))return res.status(409).json({error:"Cannot verify that every fixture is still before kickoff"});
+    kickoffAt=new Date(Math.min(...fixtures.map(f=>Date.parse(f.kickoff_time)))).toISOString();
+    if(Date.now()>=Date.parse(kickoffAt))return res.status(409).json({error:"First kickoff has passed. New late picks are closed."});
   }
-  pred.votes = pred.votes || [];
-  const existing = pred.votes.find(v => v.managerId === managerId);
-  if (existing) {
-    existing.text = text;
-    existing.at = nowISO();
-    existing.enteredByAdmin = true;
-  } else {
-    pred.votes.push({ managerId, displayName: who.displayName, text, at: nowISO(), enteredByAdmin: true });
+  if(!["open","locked"].includes(pred.status))return res.status(409).json({error:"Prediction changed; refresh"});
+  const at=nowISO();
+  if(late&&Date.parse(at)>=Date.parse(kickoffAt))return res.status(409).json({error:"First kickoff has passed"});
+  if(!late&&pred.round&&entryDeadlinePassed(pred.round,pred.deadlineAt))return res.status(409).json({error:"Deadline passed; refresh and explicitly approve late entries"});
+  pred.votes=pred.votes||[];
+  const results=[],added=[];
+  for(const v of inputs){
+    const managerId=v?.managerId,who=(s.managers||[]).find(m=>m.id===managerId);
+    const raw=String(v?.text||v?.option||"").trim();
+    let error=null,text=raw;
+    if(!who||!raw||raw.length>280)error="Invalid manager or answer";
+    else if(pred.metric&&!isFullyPaidFor(who,"fpl"))error="Paid FPL membership required";
+    else if(pred.votes.some(x=>x.managerId===managerId))error="Existing pick preserved";
+    else if(pred.answerType){text=canonicalPredictionAnswer(pred,raw);if(text===null)error="Invalid exact answer from eligible pool";}
+    else{const opts=parsePredictionOptions(pred.options);if(opts.length){text=opts.find(o=>o.toLowerCase()===raw.toLowerCase());if(!text)error="Pick a listed option";}}
+    if(error){results.push({managerId,status:"skipped",error});continue;}
+    const vote={managerId,displayName:who.displayName,text,at,enteredByAdmin:true};
+    if(late)Object.assign(vote,{adminLateApproved:true,adminLateKickoffAt:kickoffAt,adminLateReason:reason});
+    pred.votes.push(vote);added.push(managerId);results.push({managerId,status:"saved"});
   }
-  await persistStore();
-  await logEvent("prediction_admin_vote", { id: pred.id, managerId });
-  res.json({ ok: true, prediction: pred, message: `Recorded prediction for ${who.displayName}.` });
-});
-
-app.post("/api/admin/prediction/:id/votes-bulk", async (req, res) => {
-  if (!isAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
-  const votes = Array.isArray((req.body || {}).votes) ? req.body.votes : [];
-  const s = await loadStore();
-  const pred = getPredictionsList(s).find(p => p.id === req.params.id);
-  if (!pred) return res.status(404).json({ error: "Prediction not found" });
-  if (["settled","superseded"].includes(pred.status)) return res.status(400).json({ error: "Prediction is settled or superseded" });
-  pred.votes = pred.votes || [];
-  let n = 0;
-  votes.forEach(v => {
-    const managerId = v && v.managerId;
-    let text = String((v && (v.text || v.option)) || '').trim();
-    if (!managerId || !text) return;
-    const who = (s.managers || []).find(m => m.id === managerId);
-    if (!who) return;
-    const opts = parsePredictionOptions(pred.options);
-    if (opts.length) {
-      const match = opts.find(o => o.toLowerCase() === text.toLowerCase());
-      if (!match) return;
-      text = match;
-    }
-    const existing = pred.votes.find(x => x.managerId === managerId);
-    if (existing) {
-      existing.text = text;
-      existing.at = nowISO();
-      existing.enteredByAdmin = true;
-    } else {
-      pred.votes.push({ managerId, displayName: who.displayName, text, at: nowISO(), enteredByAdmin: true });
-    }
-    n++;
-  });
-  await persistStore();
-  await logEvent("prediction_admin_votes_bulk", { id: pred.id, count: n });
-  res.json({ ok: true, prediction: pred, message: `Saved ${n} prediction(s).` });
-});
+  if(added.length){
+    await persistStore();
+    await logEvent("prediction_admin_votes",{id:pred.id,round:pred.round,managerIds:added,late,reason:late?reason:undefined,at,kickoffAt});
+    await queueAdminBackup("prediction-admin-"+pred.id+"-"+Date.parse(at));
+  }
+  res.json({ok:true,results,message:"Saved "+added.length+" prediction(s). Existing picks unchanged.",prediction:predictionForViewer(pred,null)});
+}
+app.post("/api/admin/prediction/:id/vote-for",(req,res)=>recordCommissionerPredictions(req,res,true));
+app.post("/api/admin/prediction/:id/votes-bulk",(req,res)=>recordCommissionerPredictions(req,res));
 
 app.post("/api/admin/reconstruct-beef", async (req, res) => {
   if (!isAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
