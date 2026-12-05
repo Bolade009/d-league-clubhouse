@@ -204,7 +204,7 @@ function queueCompetitionNotice(job) {
       // FPL requires independently verified official finality; UCL uses the admin-entered final-score workflow.
       if (comp === "fpl") {
         const official = await safeFetchJSON(FPL_BASE + "/bootstrap-static/");
-        if (!official?.events?.some(e=>e.id===job.round && e.finished)) return;
+        if (!official?.events?.some(e=>e.id===job.round && officialFplFinal(e))) return;
         nextDeadline=official.events.filter(e=>e.id>job.round&&Date.parse(e.deadline_time)>Date.now()).sort((a,b)=>a.id-b.id)[0]||null;
         const league=String(s.settings.leagueIds?.fplH2h||"");
         if(/^[1-9]\d*$/.test(league)){
@@ -381,7 +381,7 @@ function queueFplInformational(events){
   const floor=Number(process.env.DLEAGUE_FIRST_FPL_GW||0);
   if(!Number.isFinite(cutoff)||floor<1)return;
   const s=getStore();
-  for(const e of events.filter(e=>e.finished===true&&e.id>=floor)){
+  for(const e of events.filter(e=>officialFplFinal(e)&&e.id>=floor)){
     const rows=(s.ledger||[]).filter(l=>l.type==="weekly_win"&&l.competition==="fpl"&&Number(l.round)===e.id&&Date.parse(l.at)>=cutoff&&Date.now()-Date.parse(l.at)<72*3600000);
     if(!rows.length)continue;
     queueCompetitionNotice({kind:"round",key:"fpl:"+e.id,comp:"fpl",round:e.id,entryIds:rows.map(l=>l.id)});
@@ -2067,11 +2067,19 @@ function calculateRoundPot(compKey, round, paidCount) {
 
 const settlingRounds = new Map();
 let fplEvents = [];
+function officialFplFinal(event){return event?.finished===true&&event.data_checked!==false;}
 function finalRoundScores(s, comp, round) {
-  const eligible = getEligibleManagers(comp);
-  if (!eligible.length || !Number.isInteger(round) || round < 1 || round > (comp==="fpl"?38:17)) return null;
-  const rows = eligible.map(m => (s.scores||[]).filter(sc=>sc.managerId===m.id && sc.competition===comp && Number(sc.round)===round && sc.isFinal===true && !sc.simulated && Number.isFinite(sc.points) && (comp==="fpl"?sc.source==="official-fpl":sc.source==="manual-admin")));
-  return rows.every(r=>r.length===1) ? rows.map(r=>r[0]) : null;
+  if(!["fpl","ucl"].includes(comp)||!Number.isInteger(round)||round<1||round>(comp==="fpl"?38:17))return null;
+  const paid=new Set((s.payments||[]).filter(p=>p.competition===comp&&p.status==="confirmed").map(p=>p.managerId));
+  const eligible=(s.managers||[]).filter(m=>paid.has(m.id));
+  if(!eligible.length)return null;
+  const rows=new Map();
+  for(const sc of s.scores||[]){
+    if(sc.competition!==comp||Number(sc.round)!==round||sc.isFinal!==true||sc.simulated||!Number.isFinite(sc.points)||sc.source!==(comp==="fpl"?"official-fpl":"manual-admin")||!paid.has(sc.managerId))continue;
+    if(rows.has(sc.managerId))return null;
+    rows.set(sc.managerId,sc);
+  }
+  return eligible.every(m=>rows.has(m.id))?eligible.map(m=>rows.get(m.id)):null;
 }
 async function settleWeeklyPot(comp, round, noticeOptions = {}) {
   round=Number(round);
@@ -2080,7 +2088,7 @@ async function settleWeeklyPot(comp, round, noticeOptions = {}) {
   const task=(async()=>{
     if(comp==="fpl"){
       const events=noticeOptions.events || (await safeFetchJSON(FPL_BASE+"/bootstrap-static/"))?.events;
-      if(!events?.some(e=>Number(e.id)===round && e.finished===true)) return 0;
+      if(!events?.some(e=>Number(e.id)===round && officialFplFinal(e))) return 0;
     } else if(comp!=="ucl") return 0;
     const s=await loadStore();
     const rows=finalRoundScores(s,comp,round);
@@ -2782,7 +2790,7 @@ async function autoSettleIfNeeded(comp="all", events=null) {
       if(official?.length) {
         fplEvents=official;
         await maintainWeeklyEntries(s,official);
-        for(const event of official.filter(e=>e.finished===true).sort((a,b)=>a.id-b.id)){
+        for(const event of official.filter(officialFplFinal).sort((a,b)=>a.id-b.id)){
           const round=Number(event.id);
           await autoSettleBeefs(round);
           if(!finalRoundScores(s,"fpl",round))continue;
@@ -2790,7 +2798,7 @@ async function autoSettleIfNeeded(comp="all", events=null) {
           await settleSponsoredAwards(round);
           await settleAutomaticPredictions(s,round);
         }
-        if(official.some(e=>e.id===38&&e.finished===true)&&finalRoundScores(s,"fpl",38))await settleEndOfSeasonH2HAndRunners();
+        if(official.some(e=>e.id===38&&officialFplFinal(e))&&finalRoundScores(s,"fpl",38))await settleEndOfSeasonH2HAndRunners();
       }
     }
     if(comp!=="fpl"){
@@ -2832,7 +2840,7 @@ async function maintainWeeklyEntries(s, events) {
 }
 async function settleAutomaticPredictions(s,round){
   const rows=finalRoundScores(s,"fpl",round);
-  const event=fplEvents.find(e=>Number(e.id)===round&&e.finished===true);
+  const event=fplEvents.find(e=>Number(e.id)===round&&officialFplFinal(e));
   if(!rows||!event)return;
   for(const pred of getPredictionsList(s).filter(p=>p.metric&&Number(p.round)===round&&p.status!=="settled")){
     const avg=event.average_entry_score;
@@ -2999,7 +3007,7 @@ async function initiateTransfer(managerId, amount, reason, suppliedReference) {
         try {
           const body = JSON.parse(data);
           logEvent("transfer_initiated", { managerId, amount, reference, status: body.status });
-          resolve({ success: !!body.status, data: body.data, reference });
+          resolve({ success: !!body.status, data: body.data, reference, uncertain:Number(res.statusCode)>=500 });
         } catch { resolve({ success:false,uncertain:true,reference }); }
       });
     });
@@ -3058,7 +3066,7 @@ async function syncFPLInternal(roundsToSync = null) {
   const eventMap = {};
   bootstrap.events.forEach(ev => { eventMap[ev.id] = ev; });
   const paid=getEligibleManagers("fpl");
-  const needRecovery=bootstrap.events.filter(e=>e.finished===true && paid.length &&
+  const needRecovery=bootstrap.events.filter(e=>officialFplFinal(e) && paid.length &&
     !(s.ledger||[]).some(l=>l.type==="weekly_win"&&l.competition==="fpl"&&Number(l.round)===e.id) &&
     !finalRoundScores(s,"fpl",e.id)).map(e=>e.id);
   // Recover at most two older rounds per pass; avoid unbounded sync work on free-tier.
@@ -3098,7 +3106,7 @@ async function syncFPLInternal(roundsToSync = null) {
     for (const r of rounds) {
       if (r > current) continue;
       const saved=getManagerScore(mgr.id,"fpl",r);
-      if(eventMap[r]?.finished&&saved?.source==="official-fpl"&&saved.isFinal&&!saved.simulated&&Number.isFinite(saved.points)&&Array.isArray(saved.picks)&&saved.picks.length===15&&saved.picks.every(p=>Number.isFinite(p.points)))continue;
+      if(officialFplFinal(eventMap[r])&&saved?.source==="official-fpl"&&saved.isFinal&&!saved.simulated&&Number.isFinite(saved.points)&&Array.isArray(saved.picks)&&saved.picks.length===15&&saved.picks.every(p=>Number.isFinite(p.points)))continue;
 
       const picksUrl = `${FPL_BASE}/entry/${teamId}/event/${r}/picks/`;
       const entryUrl = `${FPL_BASE}/entry/${teamId}/`;
@@ -3112,7 +3120,7 @@ async function syncFPLInternal(roundsToSync = null) {
         const picksData = await safeFetchJSON(picksUrl);
         if (picksData) {
           const ev = eventMap[r];
-          const eventFinished = !!(ev && ev.finished);
+          const eventFinished = officialFplFinal(ev);
 
           // Always fetch live data for per-player breakdown (stats, bps etc). This is cheap and used for lineup viewer.
           live = liveByRound.get(r);
@@ -3186,7 +3194,7 @@ async function syncFPLInternal(roundsToSync = null) {
           if (entry && entry.current_event === r && typeof entry.summary_event_points === "number") {
             points = entry.summary_event_points;
             source = "official-fpl";
-            isFinal = !!(eventMap[r] && eventMap[r].finished);
+            isFinal = officialFplFinal(eventMap[r]);
           }
         }
       } catch (e) {
@@ -4971,12 +4979,12 @@ app.post("/api/admin/force-settle-round", async (req, res) => {
   const r = Number(round) || ((s.settings.currentRound && s.settings.currentRound[comp]) || 1) - 1;
   // Trigger settle logic for the round
   try {
-    // Simplified: call internal settle if available, else just log
-    await settleWeeklyPot(comp, r, {explicitUclFinalize:comp==="ucl" && announceUclFinalized===true}); // existing settlement, opt-in notification
-  } catch(e) {}
-  if(comp==="fpl" && (await safeFetchJSON(FPL_BASE+"/bootstrap-static/"))?.events?.some(e=>e.id===r&&e.finished===true))await autoSettleBeefs(r);
+    await settleWeeklyPot(comp, r, {explicitUclFinalize:comp==="ucl" && announceUclFinalized===true});
+  } catch(e) {return res.status(503).json({error:"Settlement could not be verified. Check final scores and retry."});}
+  if(comp==="fpl" && (await safeFetchJSON(FPL_BASE+"/bootstrap-static/"))?.events?.some(e=>e.id===r&&officialFplFinal(e)))await autoSettleBeefs(r);
   await persistStore();
-  res.json({ ok: true, round: r, comp, message: `Forced settle + auto beefs for ${comp} round ${r}. Check ledger and beefs.` });
+  const settled=(getStore().ledger||[]).some(l=>l.type==="weekly_win"&&l.competition===comp&&Number(l.round)===r);
+  res.json({ok:settled,round:r,comp,message:settled?`Round ${r} settled or already settled. Check ledger.`:`Round ${r} not settled: official finality or complete scores missing.`});
 });
 
 // Simulate a round (mock scores for testing pots/beefs without real FPL sync)
@@ -5044,11 +5052,11 @@ app.post("/api/admin/confirm-payout", async (req, res) => {
   // IMPORTANT: never add a second negative debit here — the original request already debited the wallet.
   const payoutEntry = (s.ledger || []).slice().reverse().find(l =>
     l.managerId === managerId &&
-    Math.abs(l.amount || 0) === amt &&
+    (Math.abs(l.amount || 0) === amt||Number(l.bankAmount)===amt) &&
     (l.type === "payout_requested" || l.type === "payout_completed" || l.type === "payout_confirmed")
   );
 
-  if(payoutEntry?.transferStatus==="pending")return res.status(409).json({error:"Verify the pending Paystack transfer before manual payout; do not double pay."});
+  if(payoutEntry?.transferStatus==="pending"||payoutEntry?.transferStatus==="success"||payoutEntry?.transferStatus==="manual-confirmed")return res.status(409).json({error:"Verify transfer status; pending or completed withdrawals must not be paid manually."});
   if (payoutEntry) {
     payoutEntry.transferStatus="manual-confirmed";
     payoutEntry.note = `Payout confirmed by admin — manual bank transfer completed.`;
