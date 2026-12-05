@@ -295,7 +295,7 @@ function clubhouseLink(hash=""){return (process.env.RENDER_EXTERNAL_URL||"https:
 function weeklyResultDetails(s,round){
   const name=id=>s.managers.find(m=>m.id===id)?.displayName||"Manager";
   const beefs=(s.beefs||[]).filter(b=>Number(b.joinDeadline)===round);
-  const preds=(s.settings.predictions||[]).filter(p=>Number(p.round)===round);
+  const preds=(s.settings.predictions||[]).filter(p=>Number(p.round)===round&&p.status!=="superseded");
   const sponsors=(s.sponsorships||[]).filter(sp=>Number(sp.round)===round&&sp.target!=="prediction-week");
   const paidBeef=b=>Object.keys(b.paidBy||{}).filter(id=>Number(b.paidBy[id]?.amount)>=Number(b.stake)).length>=2;
   const ready=!beefs.some(b=>b.autoSettle&&b.status==="accepted"&&paidBeef(b))&&!preds.some(p=>p.metric&&p.status!=="settled")&&!sponsors.some(sp=>sp.status==="active"&&Number.isFinite(sp.netAmount));
@@ -331,7 +331,7 @@ function queuePredictionLaunch(pred){
     const p=(s.settings.predictions||[]).find(x=>x.id===pred.id);
     if(!p||p.status!=="open"||entryDeadlinePassed(p.round,p.deadlineAt))return [];
     const url=clubhouseLink("/?prediction=1#prediction-week");
-    return paidNoticeManagers(s,"fpl").map(m=>({email:m.email,title:"PREDICTION OF THE WEEK IS LIVE",label:"FPL GAMEWEEK "+p.round,subject:"DLeague | GW"+p.round+" prediction is live",url,lines:["Hello "+m.displayName+",",p.title,p.answerType?"Enter an exact "+(p.answerType==="score"?"score (home–away)":p.answerType==="number"?"number":p.answerType+" name from the searchable list")+".": "Options: "+(p.options||[]).join(" | "),"Prize: "+notificationMoney(p.prize)+" (shared among correct entries).","Closes: "+new Date(p.deadlineAt).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"}),"Submit your prediction before the official FPL deadline: "+url]}));
+    return paidNoticeManagers(s,"fpl").map(m=>({email:m.email,title:"PREDICTION OF THE WEEK IS LIVE",label:"FPL GAMEWEEK "+p.round,subject:"DLeague | GW"+p.round+" prediction is live",url,lines:["Hello "+m.displayName+",",p.title,...(p.replaces?["This replaces the earlier prediction. Previous entries are archived; please submit a fresh answer."]:[]),p.answerType?"Enter an exact "+(p.answerType==="score"?"score (home–away)":p.answerType==="number"?"number":p.answerType+" name from the searchable list")+".": "Options: "+(p.options||[]).join(" | "),"Prize: "+notificationMoney(p.prize)+" (shared among correct entries).","Closes: "+new Date(p.deadlineAt).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"}),"Submit your prediction before the official FPL deadline: "+url]}));
   }});
 }
 function queueParticipantResult(key, audience, title, lines, kind="result"){
@@ -1677,7 +1677,7 @@ function parsePredictionOptions(raw) {
 function predictionForViewer(pred, viewerId) {
   if (!pred) return null;
   const effectiveStatus=pred.status==="open"&&pred.round&&entryDeadlinePassed(pred.round,pred.deadlineAt)?"locked":pred.status;
-  const reveal=effectiveStatus==="locked"||effectiveStatus==="settled";
+  const reveal=effectiveStatus==="locked"||effectiveStatus==="settled"||effectiveStatus==="superseded";
   return {
     ...pred,status:effectiveStatus,
     votes: (pred.votes || []).map(v => {
@@ -2990,7 +2990,7 @@ async function maintainWeeklyEntries(s, events) {
   }
   const next=nextOpenEvent(events);
   // Preserve legacy votes and prizes for manual review; do not let an undated poll block future GWs.
-  if(next&&!list.some(p=>Number(p.round)===next.id)){
+  if(next&&!list.some(p=>Number(p.round)===next.id&&p.status!=="superseded")){
     for(const old of list)if(old.status==="open"&&!old.round){old.status="locked";old.lockedAt=nowISO();old.needsReview=true;dirty=true;}
     const prediction=await buildOpenPrediction(s,next);
     if(prediction){list.push(prediction);dirty=true;}
@@ -3002,7 +3002,7 @@ async function settleAutomaticPredictions(s,round){
   const rows=finalRoundScores(s,"fpl",round);
   const event=fplEvents.find(e=>Number(e.id)===round&&officialFplFinal(e));
   if(!rows||!event)return;
-  for(const pred of getPredictionsList(s).filter(p=>p.metric&&Number(p.round)===round&&p.status!=="settled")){
+  for(const pred of getPredictionsList(s).filter(p=>p.metric&&Number(p.round)===round&&!["settled","superseded"].includes(p.status))){
     const avg=event.average_entry_score;
     let answer,answers;
     if(pred.answerType){answers=await resolveOpenPrediction(pred,rows,event,s);if(answers===null)continue;answer=answers.length?answers.join(" / "):"Void — no verifiable winning answer";}
@@ -5596,6 +5596,29 @@ app.get("/api/predictions", async (req, res) => {
     current: predictionForViewer(livePrediction(s), vid),
     recent: list.map(p => predictionForViewer(p, vid))
   });
+});
+
+// Explicit commissioner action only; no changes to published predictions on deploy.
+app.post("/api/admin/prediction/:id/replace", async (req,res)=>{
+  if(!isAdminRequest(req))return res.status(401).json({error:"Unauthorized"});
+  const s=await loadStore(),list=getPredictionsList(s),old=list.find(p=>p.id===req.params.id);
+  if(!old||old.status!=="locked"||!old.metric||old.answerType||!old.round)return res.status(409).json({error:"Only a locked legacy automatic prediction can be replaced."});
+  const boot=await safeFetchJSON(FPL_BASE+"/bootstrap-static/");
+  if(!Array.isArray(boot?.events))return res.status(503).json({error:"Official deadline unavailable."});
+  fplEvents=boot.events;
+  const event=nextOpenEvent(boot.events);
+  if(!event||Number(event.id)!==Number(old.round)||entryDeadlinePassed(old.round,event.deadline_time))return res.status(409).json({error:"Replacement is allowed only before the same gameweek deadline."});
+  if(list.some(p=>p.id!==old.id&&Number(p.round)===Number(old.round)&&p.status!=="superseded"))return res.status(409).json({error:"A replacement already exists."});
+  if(Number(old.prize)!==5000||(s.sponsorships||[]).some(x=>x.predictionId===old.id)||(s.payments||[]).some(x=>x.predictionId===old.id&&["pending","confirmed"].includes(x.status)))return res.status(409).json({error:"Sponsored prediction needs commissioner reconciliation before replacement."});
+  if((s.ledger||[]).some(l=>l.predictionId===old.id))return res.status(409).json({error:"Prediction already has financial entries."});
+  const p=await buildOpenPrediction(s,event);
+  if(!p||entryDeadlinePassed(old.round,event.deadline_time))return res.status(503).json({error:"No verified replacement question available."});
+  // Re-check the in-memory record after asynchronous data retrieval.
+  if(old.status!=="locked"||list.some(x=>x.id!==old.id&&Number(x.round)===Number(old.round)&&x.status!=="superseded"))return res.status(409).json({error:"Prediction changed; refresh first."});
+  p.id=old.id+"-open-v2";p.replaces=old.id;
+  old.status="superseded";old.supersededAt=nowISO();old.replacedBy=p.id;
+  list.push(p);await persistStore();queuePredictionLaunch(p);
+  return res.json({ok:true,prediction:predictionForViewer(p,null),message:"New prediction published; earlier entries retained in the archive and must be resubmitted."});
 });
 
 app.post("/api/admin/prediction", async (req, res) => {
