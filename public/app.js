@@ -1871,8 +1871,9 @@ function pastPredictionsHtml() {
     let result = 'Open.';
     if (settled && winners.length) result = 'Winners: ' + winners.map(w => escPred(w.displayName || 'Manager')).join(', ');
     else if (settled) result = 'No winner. Prize not paid out.';
+    else if (p.status === 'superseded') result = 'Replaced before deadline — entries archived, no payout.';
     else if (p.status === 'locked') result = 'Locked. Waiting to be settled.';
-    const reveal = settled || p.status === 'locked';
+    const reveal = settled || p.status === 'locked' || p.status === 'superseded';
     const picks = reveal
       ? votes.filter(v => v && v.text).map(v => `<div class="text-xs text-[#ccc] py-0.5">${escPred(v.displayName || 'Manager')} — ${escPred(v.text)}</div>`).join('')
       : '';
@@ -1982,6 +1983,7 @@ function renderPredictionWeek() {
         <div class="mt-3 flex flex-wrap gap-2">
           <button onclick="adminSetPrediction()" class="px-3 py-1 bg-[#222] rounded-xl text-xs">EDIT TITLE / PRIZE</button>
           ${open ? `<button onclick="adminLockPrediction('${escPred(pred.id)}', true)" class="px-3 py-1 bg-[#ffaa00] text-black font-bold rounded-xl text-xs">LOCK ENTRIES</button>` : ''}
+          ${locked && pred.metric && !pred.answerType && pred.round && Date.parse(pred.deadlineAt)>Date.now() ? `<button onclick="adminReplacePrediction('${escPred(pred.id)}')" class="px-4 py-2 bg-[#ffaa00] text-black font-bold rounded-xl text-xs">REPLACE WITH OPEN-ENDED PREDICTION</button>` : ''}
           ${locked ? `<button onclick="adminLockPrediction('${escPred(pred.id)}', false)" class="px-3 py-1 bg-[#222] rounded-xl text-xs">REOPEN</button>` : ''}
           ${locked && !settled ? `<button onclick="adminSettlePrediction('${escPred(pred.id)}')" class="px-3 py-1 bg-[#00ff85] text-black font-bold rounded-xl text-xs">SETTLE (ticked winners, or none)</button>` : ''}
         </div>
@@ -2275,6 +2277,14 @@ async function adminSetPrediction() {
   };
 }
 
+async function adminReplacePrediction(id) {
+  if(!confirm("Replace this locked question? Existing entries will be archived, not carried over. A fresh prediction and launch email will be created for the same gameweek."))return;
+  try {
+    const res=await fetchJSON('/api/admin/prediction/'+encodeURIComponent(id)+'/replace',{method:'POST',body:JSON.stringify({})});
+    alert(res.message||'Replacement published.');
+    await loadStandings();renderPredictionWeek();
+  }catch(e){alert(e.message||'Replacement failed.');}
+}
 async function adminLockPrediction(id, lock) {
   try {
     const res = await fetchJSON(`/api/admin/prediction/${id}/${lock ? 'lock' : 'unlock'}`, { method: 'POST', body: JSON.stringify({}) });
