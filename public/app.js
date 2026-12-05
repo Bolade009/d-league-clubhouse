@@ -1208,6 +1208,7 @@ async function loadAdminOverview() {
       <div class="mb-6 p-4 bg-[#1a1400] border border-[#ffaa00] rounded-3xl">
         <div class="font-bold text-[#ffaa00] mb-2 text-sm tracking-widest">🛡️ BEEF IMMORTALITY + DATA HEALING (REDEPLOY SAFE)</div>
         <div class="flex flex-wrap gap-2">
+          <button onclick="reconcilePaystackPayments()" class="px-4 py-2 bg-[#00ff85] text-black font-bold rounded-2xl text-sm">RECONCILE PAYSTACK PAYMENTS</button>
           <button onclick="repairBeefs()" class="px-4 py-2 bg-[#ffaa00] hover:bg-white text-black font-bold rounded-2xl text-sm">REPAIR BEEFS (from payments) + Persist</button>
           <button onclick="forcePersistAll()" class="px-4 py-2 bg-[#222] hover:bg-[#444] text-[#ffaa00] font-bold rounded-2xl text-sm border border-[#ffaa00]">FORCE PERSIST ALL (atomics + sidecar)</button>
           <button onclick="showAdjustRunnerPotsModal()" class="px-4 py-2 bg-[#222] hover:bg-[#444] text-[#ffaa00] font-bold rounded-2xl text-sm border border-[#ffaa00]">ADJUST 1st/2nd RUNNER-UP POTS</button>
@@ -2570,6 +2571,16 @@ async function triggerSettle() {
 }
 
 // === NEW ADMIN SUPERPOWERS (call after restore or for season ops) ===
+async function reconcilePaystackPayments() {
+  const raw=prompt('Enter exact Paystack payment references, separated by commas or new lines. The server independently verifies each reference before crediting.');
+  if(!raw)return;
+  const references=raw.split(/[\s,]+/).filter(Boolean);
+  try{
+    const res=await fetchJSON('/api/admin/reconcile-payments',{method:'POST',body:JSON.stringify({references})});
+    alert((res.results||[]).map(x=>x.reference+': '+x.status+(x.disposition?' — '+x.disposition:'')).join('\n'));
+    await loadAllData();
+  }catch(e){alert('Reconciliation failed: '+e.message);}
+}
 async function repairBeefs() {
   if (!confirm('Repair all beefs from their payment records + force write atomics? This is safe and recommended after restoring a JSON with paid beefs (e.g. bolade vs henry).')) return;
   try {

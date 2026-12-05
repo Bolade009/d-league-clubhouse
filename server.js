@@ -940,7 +940,7 @@ function reconstructBeefsFromPayments(s) {
   // Also fill/repair paidBy + prizePot from confirmed payments for all beefs
   s.beefs.forEach(b => {
     b.paidBy = b.paidBy || {};
-    stakePays.filter(p => p.beefId === b.id && p.status === 'confirmed').forEach(p => {
+    stakePays.filter(p => p.beefId === b.id && p.status === 'confirmed' && p.disposition !== 'wallet_refund').forEach(p => {
       if (!b.paidBy[p.managerId]) {
         const amt = p.amount || b.stake || 0;
         b.paidBy[p.managerId] = { amount: amt, ref: p.reference, paidAt: p.confirmedAt || p.at };
@@ -4879,7 +4879,7 @@ app.post("/api/admin/restore-from-export", async (req, res) => {
   if (Array.isArray(storeCache.beefs) && Array.isArray(storeCache.payments)) {
     storeCache.beefs.forEach(b => {
       if (!b.paidBy) b.paidBy = {};
-      storeCache.payments.filter(p => p.type === 'beef_stake' && p.beefId === b.id && p.status === 'confirmed').forEach(p => {
+      storeCache.payments.filter(p => p.type === 'beef_stake' && p.beefId === b.id && p.status === 'confirmed' && p.disposition !== 'wallet_refund').forEach(p => {
         if (!b.paidBy[p.managerId]) {
           b.paidBy[p.managerId] = { amount: p.amount || b.stake || 0, ref: p.reference, paidAt: p.confirmedAt || p.at };
           b.totalStaked = (b.totalStaked || 0) + (p.amount || b.stake || 0);
@@ -6429,7 +6429,7 @@ app.get("/api/beefs", async (req, res) => {
   if (Array.isArray(s.beefs) && Array.isArray(s.payments)) {
     s.beefs.forEach(b => {
       if (!b.paidBy) b.paidBy = {};
-      s.payments.filter(p => p.type === 'beef_stake' && p.beefId === b.id && p.status === 'confirmed').forEach(p => {
+      s.payments.filter(p => p.type === 'beef_stake' && p.beefId === b.id && p.status === 'confirmed' && p.disposition !== 'wallet_refund').forEach(p => {
         if (!b.paidBy[p.managerId]) {
           b.paidBy[p.managerId] = { amount: p.amount || b.stake || 0, ref: p.reference, paidAt: p.confirmedAt || p.at };
           b.totalStaked = (b.totalStaked || 0) + (p.amount || b.stake || 0);
@@ -6507,7 +6507,7 @@ app.get("/api/admin/beefs", async (req, res) => {
   if (Array.isArray(s.beefs) && Array.isArray(s.payments)) {
     s.beefs.forEach(b => {
       if (!b.paidBy) b.paidBy = {};
-      s.payments.filter(p => p.type === 'beef_stake' && p.beefId === b.id && p.status === 'confirmed').forEach(p => {
+      s.payments.filter(p => p.type === 'beef_stake' && p.beefId === b.id && p.status === 'confirmed' && p.disposition !== 'wallet_refund').forEach(p => {
         if (!b.paidBy[p.managerId]) {
           b.paidBy[p.managerId] = { amount: p.amount || b.stake || 0, ref: p.reference, paidAt: p.confirmedAt || p.at };
           b.totalStaked = (b.totalStaked || 0) + (p.amount || b.stake || 0);
@@ -6961,6 +6961,43 @@ app.post("/api/payments/initiate", async (req, res) => {
   }
 });
 
+// Compare authenticated Paystack data in integer kobo. A customer-paid fee
+// is not a contribution to the league. Never accept arbitrary overpayment.
+function verifiedCheckoutAmount(payment,data){
+  if(!payment||!data||data.reference!==payment.reference||data.status!=="success"||data.currency!=="NGN")return null;
+  const expected=payment.type?Number(payment.amount):Number(COMPETITIONS[payment.competition]?.seasonFee);
+  const kobo=Math.round(expected*100),gross=data.amount,fees=data.fees;
+  if(!Number.isSafeInteger(kobo)||kobo<=0||!Number.isSafeInteger(gross)||gross<kobo)return null;
+  if(gross===kobo)return expected;
+  if(!Number.isSafeInteger(fees)||fees<=0||gross-fees!==kobo)return null;
+  return expected;
+}
+async function reconcileVerifiedPayment(reference){
+  if(DEMO_MODE||!PAYSTACK_SECRET)return {reference,status:"unavailable"};
+  const s=await loadStore(),p=(s.payments||[]).find(x=>x.reference===reference);
+  if(!p)return {reference,status:"not_found"};
+  if(p.status==="confirmed")return {reference,status:"already_confirmed",disposition:p.disposition||null};
+  const data=(await safeFetchJSON("https://api.paystack.co/transaction/verify/"+encodeURIComponent(reference),6000,{Authorization:"Bearer "+PAYSTACK_SECRET}))?.data;
+  if(p.status==="confirmed")return {reference,status:"already_confirmed",disposition:p.disposition||null};
+  const expected=verifiedCheckoutAmount(p,data);
+  if(expected===null)return {reference,status:data?.status==="success"?"requires_review":"not_verified"};
+  // Reconciliation must not fabricate a missing challenge or credit a different participant.
+  if(p.type==="beef_stake"){
+    const b=(s.beefs||[]).find(x=>x.id===p.beefId);
+    if(!b||Number(b.stake)!==expected||![b.proposerId,...(b.opponentIds||[]),...(b.participants||[])].includes(p.managerId))return {reference,status:"requires_review"};
+  }
+  const confirmed=await confirmPayment(p.managerId,p.competition,reference,expected,data);
+  await queueAdminEvent("deposit-success:"+reference,"DLeague | Deposit successful",["Manager: "+(getManagerById(p.managerId)?.displayName||p.managerId),"Amount: "+notificationMoney(expected),"Reference: "+reference,confirmed.disposition?"Disposition: "+confirmed.disposition:"Verified with Paystack."],true);
+  return {reference,status:"confirmed",amount:expected,disposition:confirmed.disposition||null};
+}
+app.post("/api/admin/reconcile-payments",async(req,res)=>{
+  if(!isAdminRequest(req))return res.status(401).json({error:"Unauthorized"});
+  const refs=[...new Set(Array.isArray(req.body?.references)?req.body.references:[])];
+  if(!refs.length||refs.length>10||refs.some(x=>typeof x!=="string"||!/^(BEEF|SP|BOOST|DL-FPL|DL-UCL)-[A-Za-z0-9-]{1,120}$/.test(x)))return res.status(400).json({error:"Enter 1–10 exact Paystack references"});
+  const results=[];
+  for(const ref of refs){try{results.push(await reconcileVerifiedPayment(ref));}catch{results.push({reference:ref,status:"error_check_before_retry"});}}
+  res.json({ok:true,results});
+});
 let lastPaymentVerify=0;
 async function verifyPendingPayments(){
   if(DEMO_MODE||!PAYSTACK_SECRET||Date.now()-lastPaymentVerify<15*60000)return;
@@ -6971,10 +7008,11 @@ async function verifyPendingPayments(){
     p.lastVerifiedAt=nowISO();
     const data=(await safeFetchJSON("https://api.paystack.co/transaction/verify/"+encodeURIComponent(p.reference),6000,{Authorization:"Bearer "+PAYSTACK_SECRET}))?.data;
     if(!data||p.status==="confirmed"||data.reference!==p.reference)continue;
-    const expected=p.type?Number(p.amount):Number(COMPETITIONS[p.competition]?.seasonFee);
-    if(data.status==="success"&&Number(data.amount)===Math.round(expected*100)&&(!data.currency||data.currency==="NGN")){
+    const expected=verifiedCheckoutAmount(p,data);
+    if(expected!==null){
+      if(p.type==="beef_stake"){const b=(s.beefs||[]).find(x=>x.id===p.beefId);if(!b||Number(b.stake)!==expected||![b.proposerId,...(b.opponentIds||[]),...(b.participants||[])].includes(p.managerId))continue;}
       const confirmed=await confirmPayment(p.managerId,p.competition,p.reference,expected,data);
-      await queueAdminEvent("deposit-success:"+p.reference,"DLeague | Deposit successful",["Manager: "+(getManagerById(p.managerId)?.displayName||p.managerId),"Amount: "+notificationMoney(expected),"Reference: "+p.reference,confirmed.disposition?"Disposition: "+confirmed.disposition:"Verified with Paystack."]);
+      await queueAdminEvent("deposit-success:"+p.reference,"DLeague | Deposit successful",["Manager: "+(getManagerById(p.managerId)?.displayName||p.managerId),"Amount: "+notificationMoney(expected),"Reference: "+p.reference,confirmed.disposition?"Disposition: "+confirmed.disposition:"Verified with Paystack."],true);
     }else if(["failed","abandoned","reversed"].includes(data.status)){
       p.status="failed";await persistStore();
       await queueAdminEvent("deposit-failed:"+p.reference,"DLeague | Deposit "+data.status,["Manager: "+(getManagerById(p.managerId)?.displayName||p.managerId),"Amount: "+notificationMoney(p.amount),"Reference: "+p.reference]);
@@ -7061,10 +7099,8 @@ app.post("/api/paystack/webhook", async (req, res) => {
 
   const event = req.body;
   if (event && event.event === "charge.success") {
-    const data = event.data || {};
+    let data = event.data || {};
     const reference = data.reference;
-    const amountKobo = data.amount;
-    const amountNaira = Math.round((amountKobo || 0) / 100);
 
     const s = await loadStore();
     // More robust: find by ref even if not pending (webhook timing, OPAY etc)
@@ -7074,12 +7110,21 @@ app.post("/api/paystack/webhook", async (req, res) => {
     }
 
     if (payment && payment.status !== "confirmed") {
-      const expected=payment.type?Number(payment.amount):Number(COMPETITIONS[payment.competition]?.seasonFee);
-      if(!Number.isFinite(expected)||Number(data.amount)!==Math.round(expected*100)||data.status!=="success"||(data.currency&&data.currency!=="NGN")){
+      let expected=verifiedCheckoutAmount(payment,data);
+      // Normal signed webhooks need no extra round trip. If the charge event
+      // lacks fee details, check the provider before asking for manual review.
+      if(expected===null&&PAYSTACK_SECRET&&typeof reference==="string"){
+        const verified=(await safeFetchJSON("https://api.paystack.co/transaction/verify/"+encodeURIComponent(reference),6000,{Authorization:"Bearer "+PAYSTACK_SECRET}))?.data;
+        if(payment.status==="confirmed")return res.status(200).send("OK");
+        const verifiedAmount=verifiedCheckoutAmount(payment,verified);
+        if(verifiedAmount!==null){data=verified;expected=verifiedAmount;}
+      }
+      if(expected===null){
         await queueAdminEvent("deposit-mismatch:"+reference,"DLeague | Deposit requires review",["Reference: "+reference,"Payment amount or currency did not match the checkout. No prize credit applied."]);return res.status(200).send("Review required");
       }
-      const confirmed=await confirmPayment(payment.managerId, payment.competition, reference, amountNaira, data);
-      await queueAdminEvent("deposit-success:"+reference,"DLeague | Deposit successful",["Manager: "+(getManagerById(payment.managerId)?.displayName||payment.managerId),"Amount: "+notificationMoney(amountNaira),"Reference: "+reference,"Type: "+(payment.type||payment.competition),confirmed.disposition?"Disposition: "+confirmed.disposition:"Confirmed."]);
+      if(payment.type==="beef_stake"){const b=(s.beefs||[]).find(x=>x.id===payment.beefId);if(!b||Number(b.stake)!==expected||![b.proposerId,...(b.opponentIds||[]),...(b.participants||[])].includes(payment.managerId)){await queueAdminEvent("deposit-review:"+reference,"DLeague | Deposit requires review",["Reference: "+reference,"Missing or inconsistent beef binding."]);return res.status(200).send("Review required");}}
+      const confirmed=await confirmPayment(payment.managerId, payment.competition, reference, expected, data);
+      await queueAdminEvent("deposit-success:"+reference,"DLeague | Deposit successful",["Manager: "+(getManagerById(payment.managerId)?.displayName||payment.managerId),"Amount: "+notificationMoney(expected),"Reference: "+reference,"Type: "+(payment.type||payment.competition),confirmed.disposition?"Disposition: "+confirmed.disposition:"Confirmed."],true);
       await logEvent("webhook_charge_success", { reference });
     } else if (payment) {
       // already confirmed, ignore
