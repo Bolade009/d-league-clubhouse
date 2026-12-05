@@ -7099,10 +7099,8 @@ app.post("/api/paystack/webhook", async (req, res) => {
 
   const event = req.body;
   if (event && event.event === "charge.success") {
-    const data = event.data || {};
+    let data = event.data || {};
     const reference = data.reference;
-    const amountKobo = data.amount;
-    const amountNaira = Math.round((amountKobo || 0) / 100);
 
     const s = await loadStore();
     // More robust: find by ref even if not pending (webhook timing, OPAY etc)
@@ -7112,7 +7110,15 @@ app.post("/api/paystack/webhook", async (req, res) => {
     }
 
     if (payment && payment.status !== "confirmed") {
-      const expected=verifiedCheckoutAmount(payment,data);
+      let expected=verifiedCheckoutAmount(payment,data);
+      // Normal signed webhooks need no extra round trip. If the charge event
+      // lacks fee details, check the provider before asking for manual review.
+      if(expected===null&&PAYSTACK_SECRET&&typeof reference==="string"){
+        const verified=(await safeFetchJSON("https://api.paystack.co/transaction/verify/"+encodeURIComponent(reference),6000,{Authorization:"Bearer "+PAYSTACK_SECRET}))?.data;
+        if(payment.status==="confirmed")return res.status(200).send("OK");
+        const verifiedAmount=verifiedCheckoutAmount(payment,verified);
+        if(verifiedAmount!==null){data=verified;expected=verifiedAmount;}
+      }
       if(expected===null){
         await queueAdminEvent("deposit-mismatch:"+reference,"DLeague | Deposit requires review",["Reference: "+reference,"Payment amount or currency did not match the checkout. No prize credit applied."]);return res.status(200).send("Review required");
       }
