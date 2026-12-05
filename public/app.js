@@ -935,7 +935,7 @@ function renderActiveBeefs() {
     const totalProposed = (b.participants || []).length;
     const statusClass = b.status === 'accepted' ? 'text-[#00ff85]' : 'text-yellow-400';
     const deep = b.id ? `${location.origin}/?beef=${b.id}` : location.origin;
-    const safeShare = encodeURIComponent(`D League Beef: ${b.proposerName || ''} vs ${(b.opponentNames||[]).join(' & ')} for "${b.category}" Pot ₦${potSize} — ${deep}`);
+    const safeShare = encodeURIComponent(`D League Beef — ${b.joinDeadline ? "GW"+b.joinDeadline : "round unassigned"}: ${b.proposerName || ''} vs ${(b.opponentNames||[]).join(' & ')} for "${b.category}" Pot ₦${potSize} — ${deep}`);
     const preset = BEEF_PRESETS.find(p => p.id === b.category);
     const beefDesc = preset ? preset.desc : (b.category || '');
 
@@ -950,7 +950,7 @@ function renderActiveBeefs() {
     if (standingsData && standingsData.all) standingsData.all.forEach(m => { nameMap[m.id] = m.displayName; });
     const currentGW = (standingsData && standingsData.currentRound && standingsData.currentRound.fpl) || 1;
     const joinGW = b.joinDeadline || currentGW;
-    const displayGW = joinGW; // the contest belongs to its actual target GW
+    const displayGW = b.joinDeadline || null; // never infer an unassigned contest from current GW
     let pendingHtml = '';
     if ((isParticipant || isAdmin) && b.joinRequests && b.joinRequests.length > 0) {
       const reqs = b.joinRequests.map(rid => {
@@ -969,7 +969,8 @@ function renderActiveBeefs() {
           <span class="text-xl font-black">₦${(potSize || 0).toLocaleString()}</span>
         </div>
         <div class="text-xs mt-0.5">Paid: ${paidCount} — ${paidNames}</div>
-        <div class="text-xs">Status: <span class="${statusClass} font-semibold">${b.status || 'proposed'}</span>${b.locked ? ` <span class="text-red-400">(LOCKED for GW${displayGW})</span>` : ''}</div>
+        <div class="text-xs font-black tracking-wide text-[#ffaa00] mt-1">${displayGW?'GAMEWEEK '+displayGW:'GAMEWEEK UNASSIGNED'} · ${b.locked?'ENTRIES LOCKED':'ENTRIES OPEN'}</div>
+        <div class="text-xs">Status: <span class="${statusClass} font-semibold">${b.status || 'proposed'}</span></div>
         <div class="mt-2 flex flex-wrap gap-1 text-[10px]">
           <button onclick="showWhatsAppShare(decodeURIComponent('${safeShare}'), 'Share beef'); event.stopImmediatePropagation();" class="px-2 py-0.5 bg-[#ffaa00] text-black rounded">📲 Share WA + Link</button>
           ${!b.locked && b.status === 'proposed' && isParticipant ? `<button onclick="respondToBeefLink('${b.id}', 'accept')" class="px-2 py-0.5 bg-[#00ff85] text-black rounded">Accept</button>` : ''}
@@ -1860,10 +1861,10 @@ function isCommissionerClient() {
   return !!(currentManager && currentManager.email && currentManager.email.toLowerCase() === 'bolade.oladejo@gmail.com');
 }
 
-function pastPredictionsHtml() {
+function pastPredictionsHtml(active=false) {
   const list = (standingsData && Array.isArray(standingsData.predictions)) ? standingsData.predictions : [];
   const liveId = standingsData && standingsData.currentPrediction && standingsData.currentPrediction.id;
-  const past = list.filter(p => p && p.id !== liveId).slice().reverse();
+  const past = list.filter(p => p && p.id !== liveId && (active ? !['settled','superseded'].includes(p.status) : ['settled','superseded'].includes(p.status))).slice().sort((a,b)=>(Number(b.round)||0)-(Number(a.round)||0));
   if (!past.length) return '';
   const cards = past.map(p => {
     const winners = Array.isArray(p.winners) ? p.winners : [];
@@ -1885,14 +1886,15 @@ function pastPredictionsHtml() {
       if (!isNaN(dt.getTime())) whenLabel = dt.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
     }
     return `<div class="border border-[#333] rounded-2xl p-3 bg-[#111]">
-      <div class="font-semibold">${escPred(p.title || 'Prediction')}</div>
+      <div class="text-xs font-black tracking-widest ${active?'text-[#ffaa00]':'text-[#888]'}">${p.round?'GAMEWEEK '+escPred(p.round):'GAMEWEEK UNASSIGNED'} ${active?' · '+(p.status==='locked'?'ENTRIES LOCKED':'ENTRIES OPEN'):''}</div>
+      <div class="font-semibold mt-1">${escPred(p.title || 'Prediction')}</div>
       <div class="text-xs text-[#888] mt-0.5">Prize ₦${Number(p.prize || 0).toLocaleString()}${whenLabel ? ' · ' + whenLabel : ''} · ${votes.length} pick${votes.length === 1 ? '' : 's'}</div>
       <div class="text-sm mt-1 ${winners.length ? 'text-[#00ff85]' : 'text-[#ccc]'}">${result}</div>
-      ${picks ? `<details class="mt-1"><summary class="text-[11px] text-[#888] cursor-pointer">Show picks</summary><div class="mt-1">${picks}</div></details>` : ''}
+      ${picks ? `<details class="mt-1" ${active?'open':''}><summary class="text-[11px] text-[#888] cursor-pointer">${active?'View submitted predictions':'Show picks'}</summary><div class="mt-1">${picks}</div></details>` : ''}
     </div>`;
   }).join('');
   return `<div class="mt-4">
-    <div class="font-black text-sm tracking-[-0.3px] text-[#ccc] mb-2">PREVIOUS PREDICTIONS</div>
+    <div class="font-black text-sm tracking-[-0.3px] text-[#ccc] mb-2">${active?'ACTIVE PREDICTIONS — AWAITING OFFICIAL RESULTS':'PREVIOUS PREDICTIONS'}</div>
     <div class="space-y-2">${cards}</div>
   </div>`;
 }
@@ -1903,6 +1905,7 @@ function renderPredictionWeek() {
   const pred = (standingsData && standingsData.currentPrediction) || null;
   const admin = isCommissionerClient();
   const history = pastPredictionsHtml();
+  const active = pastPredictionsHtml(true);
   if (!pred) {
     el.innerHTML = (admin
       ? `<div class="p-5 bg-[#0a1a12] border-2 border-[#00ff85] rounded-3xl">
@@ -1913,7 +1916,7 @@ function renderPredictionWeek() {
       : `<div class="p-5 bg-[#1c1c1c] border border-[#333] rounded-3xl">
            <div class="font-black text-xl tracking-[-0.5px]">PREDICTION OF THE WEEK</div>
            <div class="text-sm text-[#888] mt-1">Waiting for this week's question. Check back after the commissioner posts it.</div>
-         </div>`) + history;
+         </div>`) + active + history;
     return;
   }
   const votes = pred.votes || [];
@@ -1956,9 +1959,10 @@ function renderPredictionWeek() {
     ? `<div class="mt-2 text-sm text-[#00ff85]">Winners: ${pred.winners.map(w => `${escPred(w.displayName)} (₦${(w.amount||0).toLocaleString()})`).join(' · ')}</div>`
     : (settled ? `<div class="mt-2 text-sm text-[#888]">Settled — no winner. Prize not paid out.</div>` : '');
   el.innerHTML = `
+    ${active}
     <div class="p-5 border-2 border-[#00ff85] rounded-3xl" style="background:radial-gradient(ellipse at top right,#164c32 0%,#0a1a12 45%,#090e0c 100%);box-shadow:0 8px 30px #00ff8512">
       <div class="flex flex-wrap items-baseline justify-between gap-2">
-        <div class="font-black text-xl text-[#00ff85] tracking-[-0.5px]">PREDICTION OF THE WEEK</div>
+        <div><div class="text-xs font-black tracking-widest text-[#ffaa00]">${pred.round?"GAMEWEEK "+escPred(pred.round):"GAMEWEEK UNASSIGNED"} ${open?" · ENTRIES OPEN":locked?" · AWAITING RESULTS":""}</div><div class="font-black text-xl text-[#00ff85] tracking-[-0.5px]">PREDICTION OF THE WEEK</div></div>
         <div class="text-[10px] px-2 py-0.5 rounded font-mono ${open ? 'bg-[#003322] text-[#00ff85]' : (locked ? 'bg-[#332200] text-[#ffaa00]' : 'bg-[#222] text-[#888]')}">${statusLabel}</div>
       </div>
       <div class="mt-4 grid grid-cols-2 gap-3"><div class="rounded-2xl p-3 bg-[#09150e] border border-[#28694b]"><div class="text-[10px] tracking-widest text-[#aaa]">PRIZE POT</div><div class="text-3xl font-black text-[#00ff85]">₦${(pred.prize||0).toLocaleString()}</div></div><div class="rounded-2xl p-3 bg-[#09150e] border border-[#28694b]"><div class="text-[10px] tracking-widest text-[#aaa]">${open?"ENTRY DEADLINE":"ENTRIES"}</div><div class="text-sm font-bold mt-1">${open&&pred.deadlineAt?escPred(new Date(pred.deadlineAt).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"})):votes.length}</div></div></div>
@@ -2035,8 +2039,8 @@ function sharePredictionCard() {
     ? (pred.votes || []).filter(v => v.text).map(v => `• ${v.displayName || 'Manager'}: ${v.text}`)
     : [];
   const waText = revealed
-    ? `D LEAGUE CLUBHOUSE\n\nPREDICTION OF THE WEEK — LOCKED\n\n${pred.title}\n\nPrize: ₦${prize.toLocaleString()}\n\nTHE PICKS:\n${pickLines.length ? pickLines.join('\n') : '(no entries)'}\n\nSee them in the Clubhouse:\n${link}`
-    : `D LEAGUE CLUBHOUSE\n\nPREDICTION OF THE WEEK\n\n${pred.title}\n\nPrize: ₦${prize.toLocaleString()}\n${status}\nCloses: ${deadline}\n\nBlind pool — drop your answer in the Clubhouse (hidden until lock).\n\nEnter here:\n${link}`;
+    ? `D LEAGUE CLUBHOUSE\n\nPREDICTION OF THE WEEK — GW${pred.round || '?'} — LOCKED\n\n${pred.title}\n\nPrize: ₦${prize.toLocaleString()}\n\nTHE PICKS:\n${pickLines.length ? pickLines.join('\n') : '(no entries)'}\n\nSee them in the Clubhouse:\n${link}`
+    : `D LEAGUE CLUBHOUSE\n\nPREDICTION OF THE WEEK — GW${pred.round || '?'}\n\n${pred.title}\n\nPrize: ₦${prize.toLocaleString()}\n${status}\nCloses: ${deadline}\n\nBlind pool — drop your answer in the Clubhouse (hidden until lock).\n\nEnter here:\n${link}`;
 
   const W = 1080;
   const measure = document.createElement('canvas').getContext('2d');
@@ -2091,7 +2095,7 @@ function sharePredictionCard() {
 
   ctx.fillStyle = '#ffaa00';
   ctx.font = 'bold 28px sans-serif';
-  ctx.fillText('PREDICTION OF THE WEEK', 90, 280);
+  ctx.fillText('PREDICTION OF THE WEEK — GW'+(pred.round||'?'), 90, 280);
 
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 52px sans-serif';
@@ -5057,9 +5061,9 @@ async function refreshAdminBeefsList() {
         }
         const currentGW = (standingsData && standingsData.currentRound && standingsData.currentRound.fpl) || 1;
         const joinGW = bf.joinDeadline || currentGW;
-        const displayGW = Math.max(joinGW, currentGW);
+        const displayGW = bf.joinDeadline || null;
         bh += `<div class="mb-2 p-2 bg-black/60 rounded text-xs border border-[#ffaa00]">
-          <div><strong>${bf.proposerName}</strong> vs ${(bf.opponentNames||[]).join(', ')} | ${bDesc} | Pot ₦${pz} ${bf.locked ? `(LOCKED for GW${displayGW})` : ''}</div>
+          <div><strong>${bf.proposerName}</strong> vs ${(bf.opponentNames||[]).join(', ')} | ${bDesc} | Pot ₦${pz} ${displayGW?' | GW'+displayGW:' | Round unassigned'} ${bf.locked?'(LOCKED)':'(ENTRIES OPEN)'}</div>
           <div>Status: ${bf.status} | Paid: ${pstr}</div>
           ${winPreview}
           ${canC ? `<button onclick="adminCancelBeef('${bf.id}')" class="mt-1 px-2 py-0.5 bg-red-700 text-white text-[10px] rounded">${bf.status === 'settled' ? 'UNDO SETTLEMENT (restore pot)' : 'CANCEL + REFUND'}</button> ${lockBtn}` : ''}
