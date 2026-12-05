@@ -207,7 +207,7 @@ function queueCompetitionNotice(job) {
         if (!official?.events?.some(e=>e.id===job.round && e.finished)) return;
         nextDeadline=official.events.filter(e=>e.id>job.round&&Date.parse(e.deadline_time)>Date.now()).sort((a,b)=>a.id-b.id)[0]||null;
         const league=String(s.settings.leagueIds?.fplH2h||"");
-        if(/^[1-9]\\d*$/.test(league)){
+        if(/^[1-9]\d*$/.test(league)){
           const map=new Map(eligible("fpl").filter(m=>m.fpl?.teamId).map(m=>[String(m.fpl.teamId),m]));
           let complete=false;
           for(let page=1;page<=20;page++){
@@ -322,10 +322,15 @@ async function drainAdminMail(){
         const id="dleague-admin-"+crypto.createHash("sha256").update(key).digest("hex");
         const attachments=[];
         if(job.backup){
-          if(!notificationSnapshot())throw Error("backup readiness check failed");
+          if(!db)throw Error("SQLite unavailable");
           const snap={};
           for(const row of db.prepare("SELECT key,value FROM store").all())snap[row.key]=JSON.parse(row.value);
           validateSnapshot(snap,s);
+          const counts=snapshotCounts(snap);
+          for(const [kind,name] of [["managers","MANAGERS"],["payments","PAYMENTS"],["ledger","LEDGER"]]){
+            const floor=Number(process.env["DLEAGUE_NOTIFICATION_MIN_"+name]||0);
+            if(floor>0&&counts[kind]<floor)throw Error("Backup below configured "+kind+" readiness floor");
+          }
           // Export goes only to the configured private commissioner account, never the community.
           attachments.push({filename:"d-league-export-"+key.replace(/[^a-zA-Z0-9_-]/g,"-")+".json",content:Buffer.from(JSON.stringify(snap,null,2))});
         }
@@ -1626,9 +1631,10 @@ function parsePredictionOptions(raw) {
 // Blind pool: hide vote text until locked/settled. Viewer still sees their own text while open.
 function predictionForViewer(pred, viewerId) {
   if (!pred) return null;
-  const reveal = pred.status === 'locked' || pred.status === 'settled';
+  const effectiveStatus=pred.status==="open"&&pred.round&&entryDeadlinePassed(pred.round,pred.deadlineAt)?"locked":pred.status;
+  const reveal=effectiveStatus==="locked"||effectiveStatus==="settled";
   return {
-    ...pred,
+    ...pred,status:effectiveStatus,
     votes: (pred.votes || []).map(v => {
       const own = viewerId && v.managerId === viewerId;
       if (reveal || own) return { ...v };
@@ -2383,7 +2389,7 @@ const BEEF_LOGIC_MAP = {
 };
 
 function getManagerRoundData(managerId, round, s) {
-  const sc = (s.scores || []).find(sc => sc.managerId === managerId && sc.competition === 'fpl' && sc.round === round && sc.isFinal);
+  const sc = (s.scores || []).find(sc => sc.managerId === managerId && sc.competition === 'fpl' && Number(sc.round) === Number(round) && sc.isFinal);
   if (!sc) return { total: 0, picks: [], chip: null };
   // Support both flat (from sync) and nested extra
   const picks = (sc.picks || (sc.extra && sc.extra.picks)) || [];
@@ -2432,13 +2438,13 @@ function computeBeefWinner(beef, round, s) {
     if (score > bestScore) {
       bestScore = score;
       bests = [s.managers.find(mm => mm.id === pid)];
-    } else if (score === bestScore && score > 0) {
+    } else if (score === bestScore) {
       const mgr = s.managers.find(mm => mm.id === pid);
       if (mgr && !bests.some(b => b.id === mgr.id)) bests.push(mgr);
     }
   }
-  // Only return winners if positive score. Handle ties by returning array.
-  return (bestScore > 0) ? bests : null;
+  // Zero and negative scores are valid; a tie splits the funded pot.
+  return bests.length&&bests.every(Boolean)?bests:null;
 }
 
 async function autoSettleBeefs(round) {
@@ -2612,7 +2618,7 @@ async function settleBeef(beefId, winnerManagerId) {
   const s = await loadStore();
   const notificationBefore = notificationLedgerIds(s);
   const beef = (s.beefs || []).find(b => b.id === beefId);
-  if (!beef || ['settled', 'declined'].includes(beef.status)) return false;
+  if (!beef || ['settled', 'declined','cancelled'].includes(beef.status)) return false;
   const winner = s.managers.find(m => m.id === winnerManagerId);
   if (!winner) return false;
 
@@ -2639,7 +2645,8 @@ async function settleBeef(beefId, winnerManagerId) {
   writeAtomicCollection('beefs', s.beefs || []);
   await persistStore();
   await logEvent("beef_settled", { beefId, winner: winner.id, winnerShare });
-  queueNewLedgerNotice(s,notificationBefore,{kind:"beef",key:beefId,label:"BEEF: "+beef.category,audience:[...new Set([beef.proposerId,...(beef.participants||[]),...(beef.opponentIds||[]),...Object.keys(beef.paidBy||{})].filter(Boolean))]},["beef_win"]);
+  queueNewLedgerNotice(s,notificationBefore,{kind:"beef",key:beefId,label:"BEEF: "+beef.category,audience:Object.keys(beef.paidBy||{})},["beef_win"]);
+  await queueAdminBackup("beef-"+beefId);
   return true;
 }
 
@@ -2647,7 +2654,7 @@ async function settleBeefTied(beefId, winnerIds) {
   const s = await loadStore();
   const notificationBefore = notificationLedgerIds(s);
   const beef = (s.beefs || []).find(b => b.id === beefId);
-  if (!beef || ['settled', 'declined'].includes(beef.status)) return false;
+  if (!beef || ['settled', 'declined','cancelled'].includes(beef.status)) return false;
   if (!winnerIds || winnerIds.length === 0) return false;
 
   const winnerShare = beef.prizePot || 0;
@@ -2681,7 +2688,8 @@ async function settleBeefTied(beefId, winnerIds) {
   writeAtomicCollection('beefs', s.beefs || []);
   await persistStore();
   await logEvent("beef_settled", { beefId, winners: winnerIds, winnerShare, tie: true });
-  queueNewLedgerNotice(s,notificationBefore,{kind:"beef",key:beefId,label:"BEEF: "+beef.category,audience:[...new Set([beef.proposerId,...(beef.participants||[]),...(beef.opponentIds||[]),...Object.keys(beef.paidBy||{})].filter(Boolean))]},["beef_win"]);
+  queueNewLedgerNotice(s,notificationBefore,{kind:"beef",key:beefId,label:"BEEF: "+beef.category,audience:Object.keys(beef.paidBy||{})},["beef_win"]);
+  await queueAdminBackup("beef-"+beefId);
   return true;
 }
 
@@ -2776,9 +2784,9 @@ async function autoSettleIfNeeded(comp="all", events=null) {
         await maintainWeeklyEntries(s,official);
         for(const event of official.filter(e=>e.finished===true).sort((a,b)=>a.id-b.id)){
           const round=Number(event.id);
+          await autoSettleBeefs(round);
           if(!finalRoundScores(s,"fpl",round))continue;
           await settleWeeklyPot("fpl",round,{events:official});
-          await autoSettleBeefs(round);
           await settleSponsoredAwards(round);
           await settleAutomaticPredictions(s,round);
         }
@@ -2811,8 +2819,9 @@ async function maintainWeeklyEntries(s, events) {
     p.status="locked";p.lockedAt=nowISO();dirty=true;
   }
   const next=nextOpenEvent(events);
-  // Preserve manual historical predictions rather than guessing their target.
-  if(next&&!list.some(p=>Number(p.round)===next.id)&&!list.some(p=>["open","locked"].includes(p.status)&&!p.round)){
+  // Preserve legacy votes and prizes for manual review; do not let an undated poll block future GWs.
+  if(next&&!list.some(p=>Number(p.round)===next.id)){
+    for(const old of list)if(old.status==="open"&&!old.round){old.status="locked";old.lockedAt=nowISO();old.needsReview=true;dirty=true;}
     const metric=["top-score","average","above-average"][next.id%3];
     const options=metric==="top-score"?["Under 70","70–89","90 or more"]:metric==="average"?["Under 45","45–59","60 or more"]:["Less than half","Exactly half","More than half"];
     const question=metric==="top-score"?"Highest paid DLeague FPL manager score":metric==="average"?"Official FPL gameweek average":"Share of paid DLeague managers scoring strictly above the official FPL average";
@@ -3083,12 +3092,13 @@ async function syncFPLInternal(roundsToSync = null) {
     }
   } catch (e) {}
 
-  for (const mgr of s.managers) {
-    if (!mgr.fpl || !mgr.fpl.teamId) continue;
-    const teamId = mgr.fpl.teamId;
-
+  const managersToSync=s.managers.filter(m=>m.fpl?.teamId);
+  const syncManager=async mgr=>{
+    const teamId=mgr.fpl.teamId;
     for (const r of rounds) {
       if (r > current) continue;
+      const saved=getManagerScore(mgr.id,"fpl",r);
+      if(eventMap[r]?.finished&&saved?.source==="official-fpl"&&saved.isFinal&&!saved.simulated&&Number.isFinite(saved.points)&&Array.isArray(saved.picks)&&saved.picks.length===15&&saved.picks.every(p=>Number.isFinite(p.points)))continue;
 
       const picksUrl = `${FPL_BASE}/entry/${teamId}/event/${r}/picks/`;
       const entryUrl = `${FPL_BASE}/entry/${teamId}/`;
@@ -3189,7 +3199,8 @@ async function syncFPLInternal(roundsToSync = null) {
     // One history call covers every GW, including hits on weeks this sync does not re-fetch.
     // GW points stay as FPL's event score. The season total is FPL's total_points (hits already off).
     await reconcileFplHistory(s, mgr);
-  }
+  };
+  for(let i=0;i<managersToSync.length;i+=4)await Promise.all(managersToSync.slice(i,i+4).map(syncManager));
 
   // Compute round average from official scores
   const avg = computeRoundAverage(s, "fpl", current);
@@ -5295,9 +5306,10 @@ app.post("/api/admin/set-ucl-md-scores", async (req, res) => {
   if (!Number.isInteger(md)||md<1||md>17||!scores||typeof scores !== 'object'||Array.isArray(scores)) return res.status(400).json({ error: 'md and scores required' });
 
   const s = await loadStore();
+  if((s.ledger||[]).some(l=>l.type==='weekly_win'&&l.competition==='ucl'&&Number(l.round)===md))return res.status(409).json({error:'Already settled; corrections require a documented admin review.'});
   Object.entries(scores).forEach(([mgrId, pts]) => {
-    const num = parseInt(pts, 10);
-    if (isNaN(num)) return;
+    const num=Number(pts);
+    if(pts===null||pts===''||!Number.isSafeInteger(num)||!s.managers.some(m=>m.id===mgrId))return;
     // Upsert as final (admin entered)
     upsertScore(s, mgrId, 'ucl', md, num, 'manual-admin', true, {});
   });
@@ -6205,7 +6217,7 @@ app.get("/api/beefs", async (req, res) => {
       participantNames: partNames,
       paidDetails,
       currentPot: potSize,
-      locked: !!b.locked,
+      locked: !!b.locked || entryDeadlinePassed(b.joinDeadline,b.deadlineAt),
       joinDeadline: b.joinDeadline || null
     };
   });
