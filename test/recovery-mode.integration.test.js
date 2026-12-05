@@ -28,7 +28,7 @@ test('Render Free empty disk starts normally and still allows full backup upload
       SYNC_TOKEN:'TEST_ONLY_SYNC_TOKEN', EXPORT_TOKEN:'TEST_ONLY_EXPORT_TOKEN',
       ADMIN_ACCESS_CODE:'TEST_ONLY_ADMIN_CODE',
       DLEAGUE_MIN_MANAGERS:'2', DLEAGUE_MIN_PAYMENTS:'1', DLEAGUE_MIN_LEDGER:'1',
-      PAYSTACK_SECRET_KEY:'', PAYSTACK_PUBLIC_KEY:'', SMTP_HOST:'' },
+      PAYSTACK_SECRET_KEY:'TEST_ONLY_PAYSTACK_SECRET', PAYSTACK_PUBLIC_KEY:'', SMTP_HOST:'', RESEND_API_KEY:'', DLEAGUE_WHATSAPP_ENABLED:'false' },
     stdio:['ignore','pipe','pipe']
   });
   server.stdout.on('data', d => { logs += d.toString().slice(0, 20000); });
@@ -55,7 +55,12 @@ test('Render Free empty disk starts normally and still allows full backup upload
   response = await fetch(base+'/api/community');
   assert.equal(response.status,200,'Normal league API must be accessible with an empty DB');
   response = await fetch(base+'/api/paystack/webhook', {method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify({event:'charge.success'})});
-  assert.notEqual(response.status,503,'No recovery-mode shutdown of payment API');
+  assert.equal(response.status,400,'Unsigned payment webhook must be rejected by signature verification, not recovery mode');
+  assert.equal(await response.text(),'Invalid signature');
+  const raw = JSON.stringify({event:'test.noop'});
+  const signature = require('node:crypto').createHmac('sha512','TEST_ONLY_PAYSTACK_SECRET').update(raw).digest('hex');
+  response = await fetch(base+'/api/paystack/webhook', {method:'POST', headers:{'Content-Type':'application/json','x-paystack-signature':signature},body:raw});
+  assert.equal(response.status,200,'Valid signed no-op webhook remains accessible before restore');
 
   const backup = {
     managers:[
