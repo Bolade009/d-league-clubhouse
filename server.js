@@ -433,7 +433,7 @@ app.use('/api/admin/restore-from-export', (req, res, next) => {
   if (!isAdminRequest(req)) return res.status(403).json({ error: 'Admin login required' });
   return express.json({ limit: '12mb' })(req, res, next);
 });
-app.use(express.json({ limit: REQUEST_BODY_LIMIT }));
+app.use(express.json({ limit: REQUEST_BODY_LIMIT,verify:(req,res,buf)=>{if(req.originalUrl.startsWith("/api/paystack/webhook"))req.rawBody=Buffer.from(buf);} }));
 app.use(express.urlencoded({ extended: false, limit: REQUEST_BODY_LIMIT }));
 
 // Serve frontend
@@ -1721,11 +1721,26 @@ function getEligibleManagers(comp) {
   });
 }
 
+async function awardEvent(s){
+  if(!fplEvents.length)fplEvents=(await safeFetchJSON(FPL_BASE+"/bootstrap-static/"))?.events||[];
+  return fplEvents.find(e=>e.id===Number(s.settings.currentRound?.fpl)&&!e.finished&&!((s.ledger||[]).some(l=>l.type==="weekly_win"&&l.competition==="fpl"&&Number(l.round)===e.id)))||nextOpenEvent();
+}
+function sponsorTargetValid(target){return target==="prediction-week"||Object.prototype.hasOwnProperty.call(BEEF_LOGIC_MAP,String(target||"").replace(/^preset:/,""));}
+async function bindSponsor(s,target){
+  if(target==="prediction-week"){
+    const p=livePrediction(s);
+    if(!p||p.status!=="open"||(p.round&&entryDeadlinePassed(p.round,p.deadlineAt)))return null;
+    return {round:p.round||null,predictionId:p.id};
+  }
+  const e=await awardEvent(s);
+  return e?{round:e.id}:null;
+}
 async function confirmPayment(managerId, competition, reference, amount, paystackData = null) {
   const s = await loadStore();
   const mgr = getManagerById(managerId);
   const existing = s.payments.find(p => p.reference === reference);
-  if (existing) {
+  if(existing?.status==="confirmed")return existing;
+  if(existing?.type==="beef_stake"){
     if (existing.status !== "confirmed") {
       existing.status = "confirmed";
       existing.confirmedAt = nowISO();
@@ -1753,6 +1768,11 @@ async function confirmPayment(managerId, competition, reference, amount, paystac
         };
         s.beefs = s.beefs || [];
         s.beefs.push(beef);
+      }
+      if(beef&&(beef.locked||entryDeadlinePassed(beef.joinDeadline,beef.deadlineAt)||!["proposed","accepted"].includes(beef.status)||beef.paidBy?.[payerId])){
+        // Verified late/duplicate stake is returned to the payer wallet, not an already locked contest.
+        s.ledger.push({id:generateId("ldg"),type:"beef_stake_refund",managerId:payerId,amount:Number(paidAmt),reference,note:"Late or duplicate confirmed beef stake returned to wallet",at:nowISO()});
+        existing.disposition="wallet_refund";beef=null;
       }
       if (beef) {
         beef.stakePaid = true;
@@ -1786,17 +1806,9 @@ async function confirmPayment(managerId, competition, reference, amount, paystac
     return existing;
   }
 
-  const payment = {
-    id: generateId("pay"),
-    managerId,
-    competition,
-    amount: Number(amount),
-    reference,
-    status: "confirmed",
-    confirmedAt: nowISO(),
-    paystackData
-  };
-  s.payments.push(payment);
+  const payment = existing||{id:generateId("pay"),managerId,competition,reference};
+  Object.assign(payment,{amount:Number(amount),status:"confirmed",confirmedAt:nowISO(),paystackData});
+  if(!existing)s.payments.push(payment);
 
   if (payment.type === 'beef_stake' && payment.beefId) {
     let beef = (s.beefs || []).find(b => b.id === payment.beefId);
@@ -1851,17 +1863,12 @@ async function confirmPayment(managerId, competition, reference, amount, paystac
 
   if (payment.type === 'sponsor' && payment.sponsorTarget) {
     s.sponsorships = s.sponsorships || [];
-    s.sponsorships.push({
-      id: generateId("sp"),
-      sponsor: mgr.displayName,
-      sponsorManagerId: mgr.id,
-      amount: payment.amount,
-      target: payment.sponsorTarget,
-      status: 'active'
-    });
+    const sponsorRow={id:generateId("sp"),sponsor:payment.sponsorName||mgr.displayName,sponsorManagerId:mgr.id,amount:payment.amount,target:payment.sponsorTarget,round:payment.targetRound||null,predictionId:payment.predictionId||null,paymentReference:reference,status:"active",at:nowISO()};
+    s.sponsorships.push(sponsorRow);
     // Immediate house cut 60/40 to runner ups on sponsor payment
     const sponsorAmt = Number(payment.amount) || 0;
     const sponsorCut = Math.floor(sponsorAmt * 0.1);
+    sponsorRow.netAmount=sponsorAmt-sponsorCut;
     if (sponsorCut > 0) {
       const sf = Math.floor(sponsorCut * 0.5);
       const ss = Math.floor(sponsorCut * 0.3);
@@ -1878,18 +1885,11 @@ async function confirmPayment(managerId, competition, reference, amount, paystac
         at: nowISO()
       });
     }
-    // If this sponsor is for Prediction of the Week, add 90% to the live prediction prize (10% already cut above).
-    const tgt = String(payment.sponsorTarget || '').toLowerCase();
-    if (tgt === 'prediction-week' || tgt.includes('prediction of the week')) {
-      const live = livePrediction(s);
-      if (live && live.status !== 'settled') {
-        const add = Math.max(0, Number(payment.amount) - (sponsorCut || 0));
-        live.prize = (live.prize || 0) + add;
-      }
-    }
-    // Notify after confirmed payment
-    const text = `Thank you! Your sponsorship of ₦${payment.amount} for "${payment.sponsorTarget}" via Paystack is confirmed and active.`;
-    await sendEmail(mgr.email, 'Sponsorship Confirmed - D League', text);
+    if(payment.sponsorTarget==="prediction-week"){
+      const pred=getPredictionsList(s).find(p=>p.id===payment.predictionId&&p.status!=="settled");
+      if(pred){pred.prize=Number(pred.prize||0)+sponsorRow.netAmount;sponsorRow.status="allocated";}
+      else sponsorRow.status="needs_review";
+    }else if(!payment.targetRound)sponsorRow.status="needs_review";
   }
 
   if (payment.type === 'pot_boost' && payment.potTarget) {
@@ -1909,9 +1909,16 @@ async function confirmPayment(managerId, competition, reference, amount, paystac
         s.settings.secondRunnerUpPot = (s.settings.secondRunnerUpPot || 0) + amt;
       } else if (target === 'weekly') {
         // Track for current round; will be added to this week's payout + projections
-        const cur = (s.settings.currentRound && s.settings.currentRound.fpl) || 1;
-        s.settings.weeklyBoosts = s.settings.weeklyBoosts || {};
-        s.settings.weeklyBoosts[cur] = (s.settings.weeklyBoosts[cur] || 0) + amt;
+        const cur=Number(payment.targetRound);
+        if(Number.isInteger(cur)&&cur>=1&&cur<=38){
+          s.settings.weeklyBoosts=s.settings.weeklyBoosts||{};
+          s.settings.weeklyBoosts[cur]=Number(s.settings.weeklyBoosts[cur]||0)+amt;
+          const winners=(s.ledger||[]).filter(l=>l.type==="weekly_win"&&l.competition==="fpl"&&Number(l.round)===cur);
+          if(winners.length){
+            const share=Math.floor(amt/winners.length);
+            winners.forEach((w,i)=>s.ledger.push({id:generateId("ldg"),type:"weekly_boost_win",managerId:w.managerId,competition:"fpl",round:cur,amount:share+(i===0?amt-share*winners.length:0),reference,note:"Late confirmed GW"+cur+" boost to existing winner",at:nowISO()}));
+          }
+        }else payment.disposition="needs_review";
       }
 
       s.potBoosts = s.potBoosts || [];
@@ -1920,7 +1927,8 @@ async function confirmPayment(managerId, competition, reference, amount, paystac
         managerId: mgr.id,
         target,
         amount: amt,
-        round: (s.settings.currentRound && s.settings.currentRound.fpl) || null,
+        round: target==="weekly"?payment.targetRound||null:null,
+        reference,
         at: nowISO()
       });
 
@@ -1975,13 +1983,12 @@ async function confirmPayment(managerId, competition, reference, amount, paystac
   writeAtomicCollection('settings', s.settings || {});
   await persistStore();
 
-  // Email notification for main league payments (not internal beef/sponsor/pot which have their own)
-  if (mailer && mgr && mgr.email && !payment.type) {
-    try {
-      await sendEmail(mgr.email, `D League ${ (competition || 'FPL').toUpperCase() } Payment Confirmed`, 
-        `Hi ${mgr.displayName},\n\nYour payment of ₦${amount} for ${(competition || 'season').toUpperCase()} has been confirmed (ref: ${reference}).\nYou are now fully eligible.\n\nView pots, propose beefs, etc at the Clubhouse.\n\nGood luck this season!`);
-    } catch(e){ console.warn('payment email failed', e.message); }
+  if(payment.type==="sponsor"){
+    const row=(s.sponsorships||[]).find(sp=>sp.paymentReference===reference);
+    if(row&&row.status!=="needs_review")queueCommunityNotice("sponsor:"+reference,"Sponsored award: "+row.target,[row.sponsor+" sponsored "+row.target+".","Contribution: "+notificationMoney(row.amount)+" | Prize addition: "+notificationMoney(row.netAmount),row.round?"FPL GW"+row.round:"Prediction of the Week"],"#prediction-week");
   }
+  if(payment.type==="pot_boost"&&payment.disposition!=="needs_review")queueCommunityNotice("boost:"+reference,"Prize pot boosted",[mgr.displayName+" added "+notificationMoney(payment.amount)+" to the "+payment.potTarget+" pot.",payment.targetRound?"FPL GW"+payment.targetRound:"Season pot"]);
+
 
   return payment;
 }
@@ -2565,55 +2572,39 @@ async function settleEndOfSeasonH2HAndRunners() {
 }
 
 async function settleSponsoredAwards(round) {
-  const s = await loadStore();
-  const notificationBefore = notificationLedgerIds(s);
-  if (!round || round < 1) {
-    console.log(`[SponsoredAwards] Skipping pre-season round ${round}`);
-    return;
+  const s=await loadStore(), rows=finalRoundScores(s,"fpl",round);
+  if(!rows)return;
+  const byTarget=new Map();
+  for(const sp of s.sponsorships||[]){
+    if(sp.status!=="active"||Number(sp.round)!==round||!Number.isFinite(sp.netAmount)||sp.netAmount<=0)continue;
+    const target=String(sp.target||"").replace(/^preset:/,"");
+    if(!BEEF_LOGIC_MAP[target])continue;
+    if(!byTarget.has(target))byTarget.set(target,[]);
+    byTarget.get(target).push(sp);
   }
-  const noticeSponsors = (s.sponsorships||[]).filter(sp=>["active","pending"].includes(sp.status));
-  // Group sponsorships by target, sum pot
-  const byTarget = {};
-  (s.sponsorships || []).forEach(sp => {
-    if (sp.status !== 'active' && sp.status !== 'pending') return;
-    const t = sp.target || 'general';
-    if (!byTarget[t]) byTarget[t] = { pot: 0, sponsors: [] };
-    byTarget[t].pot += sp.amount || 0;
-    byTarget[t].sponsors.push(sp.sponsor || 'Sponsor');
-  });
-
-  Object.keys(byTarget).forEach(target => {
-    const data = byTarget[target];
-    let pot = data.pot;
-    if (pot <= 0) return;
-    // house cut taken immediately on sponsor payment; award full pot
-    const winnerShareTotal = pot;
-    // Find winners for this target using logic
-    const winner = computeWinnerFromLogic(target, s);
-    if (winner) {
-      const winners = [winner]; // extend for multi if needed
-      // cut already taken on sponsor payment; give full pot to winner(s)
-      const share = Math.floor(pot / winners.length);
-      winners.forEach(w => {
-        s.ledger.push({
-          id: generateId("ldg"),
-          type: "award_win",
-          managerId: w.id,
-          competition: "fpl",
-          round,
-          amount: share,
-          note: `Won ${target} sponsored by ${data.sponsors.join(', ')}`,
-          at: nowISO()
-        });
-      });
-      // mark sponsorships settled
-      s.sponsorships.forEach(sp => {
-        if (sp.target === target) sp.status = 'settled';
-      });
+  for(const [target,sponsors] of byTarget){
+    const logic=BEEF_LOGIC_MAP[target];
+    const metrics=rows.map(sc=>{
+      const picks=sc.picks||sc.extra?.picks||[];
+      if(logic!=="highestTotal"&&(!(picks.length===15)||picks.some(p=>!Number.isFinite(p.points))))return null;
+      const total=sc.points,chip=sc.activeChip||sc.extra?.activeChip;
+      const value=logic==="highestCaptain"?(picks.find(p=>p.multiplier>1)?.points||0):logic==="highestBench"?picks.filter(p=>p.position>11).reduce((n,p)=>n+p.points,0):logic==="defencePoints"?picks.filter(p=>p.type===2).reduce((n,p)=>n+p.points,0):logic==="midfieldPoints"?picks.filter(p=>p.type===3).reduce((n,p)=>n+p.points,0):logic==="forwardPoints"?picks.filter(p=>p.type===4).reduce((n,p)=>n+p.points,0):logic==="chipPerformance"?(chip?total*1.4:total):total;
+      return {id:sc.managerId,value};
+    });
+    if(metrics.some(x=>!x))continue;
+    const best=Math.max(...metrics.map(m=>m.value)),winners=metrics.filter(m=>m.value===best).sort((a,b)=>a.id.localeCompare(b.id));
+    if(!winners.length)continue;
+    for(const sp of sponsors){
+      if((s.ledger||[]).some(l=>l.sponsorshipId===sp.id)){sp.status="settled";continue;}
+      const pot=Math.floor(sp.netAmount),share=Math.floor(pot/winners.length);
+      const before=notificationLedgerIds(s);
+      winners.forEach((w,i)=>s.ledger.push({id:generateId("ldg"),type:"award_win",managerId:w.id,competition:"fpl",round,sponsorshipId:sp.id,amount:share+(i===0?pot-share*winners.length:0),note:"Won "+target+" sponsored by "+sp.sponsor,at:nowISO()}));
+      sp.status="settled";sp.settledAt=nowISO();
+      await persistStore();
+      queueNewLedgerNotice(s,before,{kind:"sponsored",key:sp.id,comp:"fpl",label:"GW"+round+" "+target,audience:[sp.sponsorManagerId].filter(Boolean)},["award_win"]);
+      await queueAdminBackup("sponsor-"+sp.id);
     }
-  });
-  await persistStore();
-  queueNewLedgerNotice(s,notificationBefore,{kind:"sponsored",key:"fpl:"+round,label:"GW"+round+" SPONSORED AWARDS",audience:noticeSponsors.filter(sp=>sp.status==="settled").map(sp=>sp.sponsorManagerId).filter(Boolean)},["award_win"]);
+  }
 }
 
 // Settle a beef: total pot = #participants * stake. 90% to winner, 10% house cut immediate to 1st/2nd runner-up pots (60/40).
@@ -2788,6 +2779,7 @@ async function autoSettleIfNeeded(comp="all", events=null) {
           if(!finalRoundScores(s,"fpl",round))continue;
           await settleWeeklyPot("fpl",round,{events:official});
           await autoSettleBeefs(round);
+          await settleSponsoredAwards(round);
           await settleAutomaticPredictions(s,round);
         }
         if(official.some(e=>e.id===38&&e.finished===true)&&finalRoundScores(s,"fpl",38))await settleEndOfSeasonH2HAndRunners();
@@ -5814,9 +5806,12 @@ app.post("/api/manager/update-persona", async (req, res) => {
 app.post("/api/sponsor", async (req, res) => {
   const mgr = getAuthenticatedManager(req);
   if (!mgr) return res.status(401).json({ error: "Login required" });
-  const { sponsorName, target, amount } = req.body || {};
-  if (!target || !amount || amount <= 0) return res.status(400).json({ error: "Invalid sponsor data" });
+  const { sponsorName, target, amount:rawAmount } = req.body || {};
+  const amount=Number(rawAmount);
+  if (!sponsorTargetValid(target)||!Number.isSafeInteger(amount)||amount<=0) return res.status(400).json({ error: "Invalid sponsor data" });
   const s = await loadStore();
+  const bound=await bindSponsor(s,target);
+  if(!bound)return res.status(400).json({error:"No eligible award round or open prediction"});
   const balance = getWalletBalance(mgr.id);
   if (balance < amount) {
     return res.json({ ok: false, needPaystack: true });
@@ -5830,23 +5825,19 @@ app.post("/api/sponsor", async (req, res) => {
     at: nowISO()
   });
   s.sponsorships = s.sponsorships || [];
-  s.sponsorships.push({
-    id: generateId("sp"),
-    sponsor: sponsorName || mgr.displayName,
-    sponsorManagerId: mgr.id,
-    amount,
-    target,
-    status: 'active'
-  });
+  const sponsorRow={id:generateId("sp"),sponsor:sponsorName||mgr.displayName,sponsorManagerId:mgr.id,amount,target,round:bound.round,predictionId:bound.predictionId||null,status:"active",at:nowISO()};
+  s.sponsorships.push(sponsorRow);
   // Immediate house cut 60/40 to 1st/2nd runner-up pots for wallet sponsors/awards too (reflects on pay)
   const sponsorAmtW = Number(amount) || 0;
   const sponsorCutW = Math.floor(sponsorAmtW * 0.1);
+  sponsorRow.netAmount=sponsorAmtW-sponsorCutW;
   if (sponsorCutW > 0) {
     const sfW = Math.floor(sponsorCutW * 0.5);
     const ssW = Math.floor(sponsorCutW * 0.3);
     const shW = sponsorCutW - sfW - ssW;
     s.settings.firstRunnerUpPot = (s.settings.firstRunnerUpPot || 0) + sfW;
     s.settings.secondRunnerUpPot = (s.settings.secondRunnerUpPot || 0) + ssW;
+    s.settings.houseFplAdmin=(s.settings.houseFplAdmin||0)+shW;
     s.ledger.push({
       id: generateId("ldg"),
       type: "runner_up_fund",
@@ -5857,26 +5848,18 @@ app.post("/api/sponsor", async (req, res) => {
     });
     writeAtomicCollection('settings', s.settings);
   }
-  const tgtW = String(target || '').toLowerCase();
-  if (tgtW === 'prediction-week' || tgtW.includes('prediction of the week')) {
-    const live = livePrediction(s);
-    if (live && live.status !== 'settled') {
-      live.prize = (live.prize || 0) + Math.max(0, Number(amount) - (sponsorCutW || 0));
-    }
+  if(target==="prediction-week"){
+    const pred=getPredictionsList(s).find(p=>p.id===bound.predictionId&&p.status!=="settled");
+    if(pred){pred.prize=Number(pred.prize||0)+sponsorRow.netAmount;sponsorRow.status="allocated";}
+    else sponsorRow.status="needs_review";
   }
+
   writeAtomicSidecar(s);
   writeAtomicCollection('sponsorships', s.sponsorships);
   writeAtomicCollection('ledger', s.ledger);
   await persistStore();
 
-  // Notify sponsor via email
-  const text = `Thank you! Your sponsorship of ₦${amount} for "${target}" has been recorded.\n\nIt will boost the pot for the award winner. Check the app for updates.`;
-  await sendEmail(mgr.email, 'Sponsorship Confirmed - D League', text);
-
-  // Notify admin
-  if (ADMIN_EMAIL && ADMIN_EMAIL !== mgr.email) {
-    await sendEmail(ADMIN_EMAIL, `New Sponsorship: ${target}`, `Sponsor: ${mgr.displayName} (${mgr.email})\nAmount: ₦${amount}\nTarget: ${target}`);
-  }
+  if(sponsorRow.status!=="needs_review")queueCommunityNotice("sponsor:"+sponsorRow.id,"Sponsored award: "+target,[sponsorRow.sponsor+" sponsored "+target+".","Contribution: "+notificationMoney(amount)+" | Prize addition: "+notificationMoney(sponsorRow.netAmount),bound.round?"FPL GW"+bound.round:"Prediction of the Week"],"#prediction-week");
 
   res.json({ ok: true });
 });
@@ -6569,20 +6552,24 @@ app.get("/api/manager/:id/full", async (req, res) => {
 // Initiate Paystack payment (real or demo)
 app.post("/api/payments/initiate", async (req, res) => {
   const { managerId, competition, sponsor } = req.body || {};
-  const mgr = getManagerById(managerId);
-  if (!mgr) return res.status(404).json({ error: "Manager not found" });
+  const mgr = getAuthenticatedManager(req);
+  if(!mgr||mgr.id!==managerId)return res.status(401).json({error:"Login required"});
 
   const s = await loadStore();
 
   if (sponsor) {
-    const { target, amount: sAmount } = sponsor;
-    if (!target || !sAmount || sAmount <= 0) return res.status(400).json({ error: "Invalid sponsor data" });
+    const {target}=sponsor;const sAmount=Number(sponsor.amount);
+    if(!sponsorTargetValid(target)||!Number.isSafeInteger(sAmount)||sAmount<=0)return res.status(400).json({error:"Invalid sponsor data"});
+    const bound=await bindSponsor(s,target);
+    if(!bound)return res.status(400).json({error:"No eligible award round or open prediction"});
     const reference = `SP-${Date.now()}-${mgr.id.slice(-6)}`;
     s.payments.push({
       id: generateId("pay"),
       managerId: mgr.id,
       type: 'sponsor',
       sponsorTarget: target,
+      sponsorName:String(sponsor.sponsorName||mgr.displayName).slice(0,100),
+      targetRound:bound.round,predictionId:bound.predictionId||null,
       amount: sAmount,
       reference,
       status: "pending",
@@ -6610,8 +6597,9 @@ app.post("/api/payments/initiate", async (req, res) => {
   }
 
   if (req.body.beef) {
-    const { beefId, amount: bAmount } = req.body.beef;
-    if (!beefId || !bAmount || bAmount <= 0) return res.status(400).json({ error: "Invalid beef stake data" });
+    const {beefId}=req.body.beef;const bAmount=Number(req.body.beef.amount);
+    const beef=(s.beefs||[]).find(b=>b.id===beefId);
+    if(!beef||!Number.isSafeInteger(bAmount)||bAmount<=0||bAmount!==Number(beef.stake)||beef.locked||entryDeadlinePassed(beef.joinDeadline,beef.deadlineAt)||!["proposed","accepted"].includes(beef.status)||beef.paidBy?.[mgr.id]||![beef.proposerId,...(beef.opponentIds||[]),...(beef.participants||[])].includes(mgr.id))return res.status(400).json({error:"Invalid or closed beef stake"});
     const reference = `BEEF-${Date.now()}-${mgr.id.slice(-6)}`;
     s.payments.push({
       id: generateId("pay"),
@@ -6645,8 +6633,10 @@ app.post("/api/payments/initiate", async (req, res) => {
   }
 
   if (req.body.potBoost) {
-    const { target, amount: pAmount } = req.body.potBoost;
-    if (!target || !pAmount || pAmount <= 0) return res.status(400).json({ error: "Invalid pot boost target or amount" });
+    const {target}=req.body.potBoost;const pAmount=Number(req.body.potBoost.amount);
+    if(!Number.isSafeInteger(pAmount)||pAmount<=0)return res.status(400).json({error:"Invalid pot boost amount"});
+    const event=target==="weekly"?await awardEvent(s):null;
+    if(target==="weekly"&&!event)return res.status(400).json({error:"No eligible gameweek to boost"});
     const validTargets = ['weekly', 'h2h', 'overall', 'cup', 'reserve'];
     if (!validTargets.includes(target)) return res.status(400).json({ error: "Invalid pot target" });
     const reference = `BOOST-${Date.now()}-${mgr.id.slice(-6)}`;
@@ -6655,6 +6645,7 @@ app.post("/api/payments/initiate", async (req, res) => {
       managerId: mgr.id,
       type: 'pot_boost',
       potTarget: target,
+      targetRound:event?.id||null,
       amount: pAmount,
       reference,
       status: "pending",
@@ -6762,8 +6753,12 @@ async function fetchPaystackInit(reference, amount, mgr, competition) {
       });
     });
     req.on("error", reject);
+    req.setTimeout(12000,()=>req.destroy(new Error("Paystack initialization timeout")));
     req.write(postData);
     req.end();
+  }).catch(async e=>{
+    await queueAdminEvent("deposit-init-error:"+reference,"DLeague | Deposit initialization failed",["Manager: "+mgr.displayName,"Reference: "+reference,"Amount: "+notificationMoney(amount),"Type: "+competition,"Check Paystack before retrying."]);
+    throw e;
   });
 }
 
@@ -6785,7 +6780,8 @@ app.post("/api/payments/simulate-success", async (req, res) => {
 // Paystack webhook — THE ONLY WAY TO CONFIRM PAYMENTS
 app.post("/api/paystack/webhook", async (req, res) => {
   const signature = req.headers["x-paystack-signature"];
-  const rawBody = JSON.stringify(req.body);
+  const rawBody = req.rawBody||JSON.stringify(req.body);
+  if(!PAYSTACK_SECRET&&!DEMO_MODE)return res.status(503).send("Webhook not configured");
 
   if (PAYSTACK_SECRET) {
     const hash = crypto.createHmac("sha512", PAYSTACK_SECRET).update(rawBody).digest("hex");
@@ -6810,7 +6806,12 @@ app.post("/api/paystack/webhook", async (req, res) => {
     }
 
     if (payment && payment.status !== "confirmed") {
-      await confirmPayment(payment.managerId, payment.competition, reference, amountNaira, data);
+      const expected=payment.type?Number(payment.amount):Number(COMPETITIONS[payment.competition]?.seasonFee);
+      if(!Number.isFinite(expected)||Number(data.amount)!==Math.round(expected*100)||data.status!=="success"||(data.currency&&data.currency!=="NGN")){
+        await queueAdminEvent("deposit-mismatch:"+reference,"DLeague | Deposit requires review",["Reference: "+reference,"Payment amount or currency did not match the checkout. No prize credit applied."]);return res.status(200).send("Review required");
+      }
+      const confirmed=await confirmPayment(payment.managerId, payment.competition, reference, amountNaira, data);
+      await queueAdminEvent("deposit-success:"+reference,"DLeague | Deposit successful",["Manager: "+(getManagerById(payment.managerId)?.displayName||payment.managerId),"Amount: "+notificationMoney(amountNaira),"Reference: "+reference,"Type: "+(payment.type||payment.competition),confirmed.disposition?"Disposition: "+confirmed.disposition:"Confirmed."]);
       await logEvent("webhook_charge_success", { reference });
     } else if (payment) {
       // already confirmed, ignore
@@ -6819,6 +6820,7 @@ app.post("/api/paystack/webhook", async (req, res) => {
     }
   }
 
+  if(event?.event==="charge.failed"&&event.data?.reference){const p=(await loadStore()).payments.find(p=>p.reference===event.data.reference);if(p&&p.status!=="confirmed"){p.status="failed";await persistStore();await queueAdminEvent("deposit-failed:"+p.reference,"DLeague | Deposit failed",["Manager: "+(getManagerById(p.managerId)?.displayName||p.managerId),"Reference: "+p.reference,"Amount: "+notificationMoney(p.amount)]);}}
   res.status(200).send("OK");
 });
 
