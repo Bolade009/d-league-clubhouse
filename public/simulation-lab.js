@@ -51,7 +51,7 @@ function createRunner(root){
  return {cancel,async run(action,data,options){
   cancel();
   if(typeof Worker!=="function")return direct(action,data,options);
-  let worker;try{worker=new Worker("/simulation-worker.js");}catch{return direct(action,data,options);}
+  let worker;try{worker=new Worker("/simulation-worker.js?v=20261206-responsive2");}catch{return direct(action,data,options);}
   return new Promise((resolve,reject)=>{
    const finish=(fn,val)=>{if(active?.worker!==worker)return;clearTimeout(active.timer);active=null;worker.terminate();fn(val);};
    active={worker,reject,timer:setTimeout(()=>finish(reject,new Error("Simulation timed out. Try again.")),45000)};
@@ -70,7 +70,7 @@ window.openClubhouseSimulation=async function(initialMode="current",compareIniti
   const data=await fetchJSON("/api/fpl/simulation");if(!root.isConnected)return;
   const engine=window.ClubhouseSimulation;if(!engine)throw Error("Simulation engine is unavailable. Refresh the page.");
   const players=new Map(data.players.map(p=>[p.id,p])),own=data.squads.find(s=>s.id===data.viewerId);
-  root.replaceChildren();append(root,el("p","text-xs text-[#aaa]","Illustrative forecasts, not official results. Each simulation uses shared player performances across managers."));
+  root.replaceChildren();append(root,el("p","text-xs text-[#aaa]","Responsive edition • Illustrative forecasts, not official results. Shared player performances across managers."));
   const timestamp=el("p","text-xs text-[#aaa]","Squads synced: "+(data.syncAt?new Date(data.syncAt).toLocaleString():"unknown")+" • FPL live feed: "+(data.sourceTimes.live?new Date(data.sourceTimes.live).toLocaleString():"unavailable"));root.append(timestamp);
   const mode=select(),compare=select();options(mode,[["current","Current GW "+data.round],...(data.round<38?[["next","Plan GW "+(data.round+1)]]:[])],initialMode);
   const defaultOpponent=data.h2h.find(p=>p.includes(data.viewerId))?.find(id=>id!==data.viewerId);
