@@ -3,7 +3,7 @@
 const avg=a=>a.reduce((n,x)=>n+x,0)/Math.max(1,a.length),seed=20261206;
 const names=(data)=>new Map(data.players.map(p=>[p.id,p]));
 function expected(model){return model?model.base+model.games.reduce((n,g)=>n+g.mean*g.play*g.fraction,0):0;}
-function analyze(data,{plan=null,maxPrice=null,hit=0,trials=180}={}){
+function analyze(data,{plan=null,maxPrice=null,outId=null,hit=0,trials=180}={}){
  if(data.round>=38||!data.nextFixtures?.length)return null;
  const players=names(data),own=data.squads.find(s=>s.id===data.viewerId);
  if(!own||own.chip==="freehit"&&!own.planningPicks||!E.complete({...own,picks:own.planningPicks||own.picks},players))return null;
@@ -11,11 +11,11 @@ function analyze(data,{plan=null,maxPrice=null,hit=0,trials=180}={}){
  const base=E.scenarioSquad(own,"next",null,own.id,players),planned=E.scenarioSquad(own,"next",plan,own.id,players);
  const models=E.makePlayerModels(data,"next",Date.parse(data.asOf)),ids=new Set([...base.picks,...planned.picks].map(p=>p.element));
  const starter=planned.picks.filter(p=>p.position<=11),captain=planned.picks.find(p=>p.multiplier>1);
- const variants=starter.map(p=>({id:p.element,team:{...planned,picks:planned.picks.map(x=>({...x,multiplier:x.element===p.element?(planned.chip==="3xc"?3:2):x.position<=11?1:0,isVice:x.element===p.element?false:x.isVice}))},values:[]}));
+ const variants=starter.flatMap(p=>starter.filter(v=>v.element!==p.element).map(v=>({id:p.element,vice:v.element,team:{...planned,picks:planned.picks.map(x=>({...x,multiplier:x.element===p.element?(planned.chip==="3xc"?3:2):x.position<=11?1:0,isVice:x.element===v.element}))},sum:0})));
  // Shortlist legal replacements by expected raw points; only verified by user-entered maximum purchase price.
  const moves=[];
  if(Number.isFinite(maxPrice)&&maxPrice>0){
-  for(const out of planned.picks){
+  for(const out of planned.picks.filter(p=>!outId||p.element===outId)){
    const old=players.get(out.element);
    const possible=data.players.filter(p=>p.type===old.type&&Number.isFinite(p.cost)&&p.cost<=maxPrice*10&&!planned.picks.some(x=>x.element===p.id)&&planned.picks.filter(x=>x.element!==out.element&&players.get(x.element)?.team===p.team).length<3);
    possible.sort((a,b)=>expected(models.get(b.id))-expected(models.get(a.id)));
@@ -30,11 +30,11 @@ function analyze(data,{plan=null,maxPrice=null,hit=0,trials=180}={}){
  for(let i=0;i<trials;i++){
   const draw=E.sampleDraw(models,ids,seed,i);
   baseline+=E.lineupScore(planned,draw,"next");
-  for(const v of variants)v.values.push(E.lineupScore(v.team,draw,"next"));
+  for(const v of variants)v.sum+=E.lineupScore(v.team,draw,"next");
   for(const m of candidates)m.values.push(E.lineupScore(m.team,draw,"next"));
  }
  baseline/=trials;
- const captains=variants.map(v=>({id:v.id,name:players.get(v.id)?.name,points:avg(v.values),gain:avg(v.values)-baseline})).sort((a,b)=>b.points-a.points);
+ const ranked=variants.map(v=>({id:v.id,name:players.get(v.id)?.name,vice:players.get(v.vice)?.name,points:v.sum/trials,gain:v.sum/trials-baseline})).sort((a,b)=>b.points-a.points),seen=new Set(),captains=ranked.filter(v=>!seen.has(v.id)&&seen.add(v.id));
  const transfers=candidates.map(m=>({out:m.out,in:m.in,outName:players.get(m.out)?.name,inName:players.get(m.in)?.name,cost:m.cost,gain:avg(m.values)-baseline-hit})).sort((a,b)=>b.gain-a.gain);
  const horizon=[];
  for(const [gw,fixtures] of Object.entries(data.horizons||{}).sort((a,b)=>Number(a[0])-Number(b[0]))){
