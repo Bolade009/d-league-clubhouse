@@ -432,6 +432,11 @@ async function fetchRecapCompetition(s,round,events,fetchJSON=safeFetchJSON){
   };
   const complete=Array.isArray(current)&&current.length>0&&current.every(m=>result(m));
   const resolved=complete?current.map(result):[];
+  const earlier=[];
+  if(complete&&start&&round>start){
+    const previous=await Promise.all(Array.from({length:Math.min(6,round-start)},(_,i)=>matches(round-i-1)));
+    for(const rows of previous)if(Array.isArray(rows)&&rows.length&&rows.every(m=>result(m)))earlier.push(...rows.map(result));
+  }
   const nextRows=Array.isArray(next)?next:[];
   const findNext=id=>nextRows.find(m=>key(m.entry_1_entry)===id||key(m.entry_2_entry)===id);
   const nextText=id=>{
@@ -455,6 +460,8 @@ async function fetchRecapCompetition(s,round,events,fetchJSON=safeFetchJSON){
     const r=resolved.find(r=>r.winner===id||r.loser===id);
     if(r?.winner===id)return [...base,r.bye?"You advanced via a confirmed bye.":"YOU ADVANCE! "+r.winnerName+" defeated "+r.loserName+" ("+r.score+(r.tied?", official tie-break":"")+").",nextText(id)];
     if(r?.loser===id)return [...base,"Cup journey ends this round. "+r.winnerName+" defeated "+r.loserName+" ("+r.score+(r.tied?", official tie-break":"")+")."];
+    const pastLoss=earlier.find(r=>r.loser===id);
+    if(pastLoss)return [...base,"Previously eliminated in GW"+pastLoss.m.event+" by "+pastLoss.winnerName+" ("+pastLoss.score+")."];
     return [...base,"No confirmed cup result for your entry this GW.",...(findNext(id)?[nextText(id)]:[])];
   }};
 }
