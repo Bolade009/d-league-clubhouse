@@ -39,10 +39,32 @@ function createDialog(){
  dialog.addEventListener("click",event=>{if(event.target!==dialog)return;const rect=dialog.getBoundingClientRect();if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)dialog.close();});
  dialog.showModal();return root;
 }
+function createRunner(root){
+ let active=null;
+ function cancel(){if(active){const task=active;active=null;task.worker.terminate();clearTimeout(task.timer);task.reject(new Error("Simulation cancelled"));}}
+ root.closest("dialog").addEventListener("close",cancel,{once:true});
+ function direct(action,data,opts){
+  if(action==="run")return window.ClubhouseSimulation.run(data,opts);
+  if(action==="analyze")return window.ClubhouseIntelligence.analyze(data,opts);
+  return window.ClubhouseIntelligence.awards(data);
+ }
+ return {cancel,async run(action,data,options){
+  cancel();
+  if(typeof Worker!=="function")return direct(action,data,options);
+  let worker;try{worker=new Worker("/simulation-worker.js");}catch{return direct(action,data,options);}
+  return new Promise((resolve,reject)=>{
+   const finish=(fn,val)=>{if(active?.worker!==worker)return;clearTimeout(active.timer);active=null;worker.terminate();fn(val);};
+   active={worker,reject,timer:setTimeout(()=>finish(reject,new Error("Simulation timed out. Try again.")),45000)};
+   worker.onmessage=e=>e.data?.ok?finish(resolve,e.data.result):finish(reject,new Error(e.data?.error||"Simulation failed"));
+   worker.onerror=()=>finish(reject,new Error("Simulation engine could not start. Refresh and retry."));
+   try{worker.postMessage({action,data,options});}catch(e){finish(reject,e);}
+  });
+ }};
+}
 window.openClubhouseSimulation=async function(initialMode="current",compareInitial=null){
  if(currentLeagueMode!=="fpl")return;
  if(!currentManager?.fplPaid){alert("Simulation Lab requires FPL membership.");return;}
- const root=createDialog();
+ const root=createDialog(),runner=createRunner(root);
  append(root,el("div","text-xs text-[#aaa]","FPL • private what-if analysis • no changes to official points, squads or wallets"),el("p","text-sm","Loading official FPL data…"));
  try{
   const data=await fetchJSON("/api/fpl/simulation");if(!root.isConnected)return;
@@ -80,18 +102,18 @@ window.openClubhouseSimulation=async function(initialMode="current",compareIniti
   options(swingPlayer,[["","No hypothetical event"],...data.players.filter(p=>data.fixtures.some(f=>!f.finished&&!f.provisional&&(f.home===p.team||f.away===p.team))&&data.squads.some(s=>s.picks.some(x=>x.element===p.id))).sort((a,b)=>a.name.localeCompare(b.name)).map(p=>[p.id,p.name])],"");
   options(swingDelta,[["3","+3 points (e.g. assist)"],["4","+4 points"],["5","+5 points"],["6","+6 points"],["-2","−2 points"],["10","+10 points"]],"3");
   append(swingBox,field("Live rank swing: choose player",swingPlayer),field("Extra raw FPL points (illustrative)",swingDelta));root.append(swingBox);
-  const output=el("div","dl-sim-section"),extra=el("div","dl-sim-section");let latestPlan=null;
+  const output=el("div","dl-sim-section"),extra=el("div","dl-sim-section");let generation=0;
   function readPlan(){if(mode.value!=="next"||!own)return null;if(Boolean(replace.value)!==Boolean(add.value)||Boolean(swapIn.value)!==Boolean(swapOut.value))throw Error("Complete both fields of any transfer or lineup swap.");return {replace:Number(replace.value),add:Number(add.value),swapIn:Number(swapIn.value),swapOut:Number(swapOut.value),captain:Number(captain.value),vice:Number(vice.value),chip:chip.value,hit:Number(hit.value)};}
   const runButton=btn("Run 1,000 scenarios",()=>render());root.append(runButton,output);
   const intelligenceButton=btn("Run advanced intelligence",()=>renderIntelligence());root.append(intelligenceButton,extra);
   function renderIntelligence(){
-   extra.replaceChildren(el("p","text-xs text-[#aaa]","Calculating advanced insights…"));intelligenceButton.disabled=true;
-   setTimeout(()=>{try{
-    if(!root.isConnected)return;
+   const ticket=++generation;runner.cancel();runButton.disabled=false;extra.replaceChildren(el("p","text-xs text-[#aaa]","Calculating advanced insights…"));intelligenceButton.disabled=true;
+   setTimeout(async()=>{try{
+    if(!root.isConnected||ticket!==generation)return;
     const I=window.ClubhouseIntelligence;if(!I)throw Error("Refresh to load the intelligence engine.");
     extra.replaceChildren();
     if(mode.value==="next"){
-      const a=I.analyze(data,{plan:readPlan(),maxPrice:price.value?Number(price.value):null,outId:Number(optOut.value)||null,hit:Math.max(0,Number(hit.value)||0)});
+      const a=await runner.run("analyze",data,{plan:readPlan(),maxPrice:price.value?Number(price.value):null,outId:Number(optOut.value)||null,hit:Math.max(0,Number(hit.value)||0)});if(!root.isConnected||ticket!==generation)return;
       if(!a)throw Error("A complete permanent squad and next fixture schedule are required.");
       append(extra,el("h3","font-bold text-[#00ff85]","🎯 CAPTAIN OPTIMIZER"),table(a.captains.slice(0,5).map(x=>[x.name,x.vice,n1(x.points),(x.gain>=0?"+":"")+n1(x.gain)]),["Captain","Vice","Squad xPts","vs selected"]));
       append(extra,el("h3","font-bold text-[#00ff85]","🔁 TRANSFER OPTIMIZER"),el("p","text-xs text-[#aaa]","Shortlisted one-transfer alternatives to your selected plan; net gain assumes the entered extra hit. Confirm your actual selling price and bank in FPL."));
@@ -100,7 +122,7 @@ window.openClubhouseSimulation=async function(initialMode="current",compareIniti
       extra.append(table(a.horizon.map(x=>["GW"+x.gw,n1(x.points),"+"+n1(x.bb),"+"+n1(x.tc)]),["GW","No chip xPts","BB upside","TC upside"]));
       extra.append(el("p","text-xs text-[#aaa]","Recorded chips: "+(a.chipHistory.map(x=>"GW"+x.round+" "+chipLabel(x.chip)).join(", ")||"None recorded")+" • Confirm your current chip inventory on FPL."));
     }else{
-      const a=I.awards(data);
+      const a=await runner.run("awards",data,{});if(!root.isConnected||ticket!==generation)return;
       append(extra,el("h3","font-bold text-[#00ff85]","🏅 AWARD & PREDICTION FORECASTS"),el("p","text-xs text-[#aaa]","Joint-first scenario frequency, not a settlement instruction. Only complete supported contests are shown."));
       for(const c of a.contests)append(extra,el("p","font-semibold",c.kind+" • "+c.category+" • ₦"+c.prize.toLocaleString()),table(c.leaders.slice(0,5).map(x=>[x.name,pct(x.prob)]),["Manager","Joint / outright first"]));
       for(const p of a.predictions)append(extra,el("p","font-semibold",p.title),table(p.leaders.map(x=>[x.name,pct(x.prob)]),["Projected answer","Joint / outright first"]),el("p","text-xs",p.own===null?"No verified eligible personal entry.":"Your eligible entry: "+pct(p.own)+" estimated correct."));
@@ -111,18 +133,18 @@ window.openClubhouseSimulation=async function(initialMode="current",compareIniti
     const history=I.accuracy(records,data.actuals);
     append(extra,el("h3","font-bold text-[#00ff85]","📈 MODEL ACCURACY TRACKER"),el("p","text-xs text-[#aaa]","First pre-final current-GW forecast per round on this device, compared with official final scores. No fabricated backtest."));
     if(history.count){append(extra,el("p","text-sm","Verified GWs: "+history.count+" • Mean absolute error: "+n1(history.mae)+" pts • 80% interval hit rate: "+pct(history.coverage)),table(history.rows.map(r=>["GW"+r.round,n1(r.mean),r.actual,n1(r.error)]),["Round","Forecast","Actual","Actual − forecast"]));}else extra.append(el("p","text-xs","No completed forecast comparisons yet."));
-   }catch(e){extra.replaceChildren(el("p","text-sm text-red-400",e.message||"Advanced intelligence unavailable."));}finally{intelligenceButton.disabled=false;}},20);
+   }catch(e){if(root.isConnected&&ticket===generation)extra.replaceChildren(el("p","text-sm text-red-400",e.message||"Advanced intelligence unavailable."));}finally{if(ticket===generation)intelligenceButton.disabled=false;}},20);
   }
   function render(){
-   planner.hidden=mode.value!=="next"||!own;swingBox.hidden=mode.value!=="current";extra.replaceChildren();latestPlan=null;
+   const ticket=++generation;runner.cancel();planner.hidden=mode.value!=="next"||!own;swingBox.hidden=mode.value!=="current";extra.replaceChildren();intelligenceButton.disabled=true;
    output.replaceChildren(el("p","text-xs text-[#aaa]","Running simulation…"));
    runButton.disabled=true;
    // Yield to the browser so the progress label paints before local compute.
-   setTimeout(()=>{try{
-    if(!root.isConnected)return;
+   setTimeout(async()=>{try{
+    if(!root.isConnected||ticket!==generation)return;
     const plan=readPlan();
-    latestPlan=plan;
-    const result=engine.run(data,{mode:mode.value,compareId:compare.value||null,plan,trials:1000,swing:swingPlayer.value?{id:Number(swingPlayer.value),points:Number(swingDelta.value)}:null});
+    const result=await runner.run("run",data,{mode:mode.value,compareId:compare.value||null,plan,trials:1000,swing:swingPlayer.value?{id:Number(swingPlayer.value),points:Number(swingDelta.value)}:null});
+    if(!root.isConnected||ticket!==generation)return;
     const ownRow=result.rows.find(r=>r.id===data.viewerId),rival=result.rows.find(r=>r.id===result.h2h?.id);
     output.replaceChildren();
     append(output,el("p","text-xs text-[#aaa]",result.coverage+"/"+result.eligible+" eligible squads modelled • 1,000 shared-player scenarios. Tied first counts for each tied manager; odds are model estimates, not calibrated probabilities."));
@@ -149,7 +171,7 @@ window.openClubhouseSimulation=async function(initialMode="current",compareIniti
     const season=result.rows.filter(r=>Number.isFinite(r.seasonEstimate)).sort((a,b)=>b.seasonEstimate-a.seasonEstimate);
     if(season.length)append(output,el("h3","font-bold","📊 PROJECTED CLASSIC LEAGUE"),el("p","text-xs text-[#aaa]","Estimated cumulative net points from complete saved previous rounds, not the official league table ("+season.length+"/"+result.eligible+" covered)."),table(season.slice(0,10).map((r,i)=>[i+1,r.name,n1(r.seasonEstimate)]),["#","Manager","Est. total"]));
     output.append(el("p","text-xs text-[#aaa]","Model: FPL live points, remaining fixture time, form, points per game, minutes, injury/availability, fixture difficulty, home advantage, attacking involvement, shared team variation, captaincy and autosubs. Unknown future picks and chip eligibility are not inferred. Forecasts may change as official data updates."));
-   }catch(e){output.replaceChildren(el("p","text-sm text-red-400",e.message||"Simulation failed."));}finally{runButton.disabled=false;}},20);
+   }catch(e){if(root.isConnected&&ticket===generation)output.replaceChildren(el("p","text-sm text-red-400",e.message||"Simulation failed."));}finally{if(ticket===generation){runButton.disabled=false;intelligenceButton.disabled=false;}}},20);
   }
   mode.onchange=render;compare.onchange=render;swingPlayer.onchange=render;swingDelta.onchange=render;render();
  }catch(e){if(root.isConnected)root.replaceChildren(el("h2","text-xl font-bold","Simulation Lab"),el("p","text-sm text-red-400",e.message||"Data unavailable. Try again after sync."),btn("Retry",()=>window.openClubhouseSimulation(initialMode,compareInitial)));}
