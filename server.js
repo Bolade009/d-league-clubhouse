@@ -294,9 +294,9 @@ function queueCompetitionNotice(job) {
         lines.push("⚔️ H2H ARENA");
         const pairs=new Set();for(const [id,h] of h2hResults){const pair=[name(id),h.name].sort().join("|");if(!pairs.has(pair)){pairs.add(pair);lines.push("H2H: "+name(id)+" "+h.own+"–"+h.other+" "+h.name);}}
         lines.push(...weeklyExtras.linesFor(null));
-        const paidTypes=new Set(["weekly_win","beef_win","prediction_win","award_win"]);
+        const paidTypes=new Set(["weekly_win","beef_win","beef_win_reversal","prediction_win","award_win"]);
         const paidTotal=s.ledger.filter(l=>l.competition==="fpl"&&Number(l.round)===job.round&&paidTypes.has(l.type)&&Number.isFinite(l.amount)).reduce((sum,l)=>sum+l.amount,0);
-        lines.push("💰 GW PAYDAY: "+notificationMoney(paidTotal)+" in recorded prize credits.");
+        lines.push("💰 GW PAYDAY: "+notificationMoney(paidTotal)+" in net recorded prize credits.");
         if(nextDeadline){
           lines.push("🚨 NEXT UP — GW"+nextDeadline.id+": "+new Date(nextDeadline.deadline_time).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"}));
           const next=(s.settings.predictions||[]).find(p=>Number(p.round)===nextDeadline.id&&p.status==="open"&&Date.parse(p.deadlineAt)>Date.now());
@@ -337,10 +337,10 @@ function queueCompetitionNotice(job) {
         let earnings=0;
         lines.push("💰 YOUR GAMEWEEK PRIZE CREDITS");
         for(const [type,label] of kinds){
-          const amount=s.ledger.filter(l=>l.managerId===m.id&&l.competition==="fpl"&&Number(l.round)===job.round&&l.type===type&&Number.isFinite(l.amount)).reduce((sum,l)=>sum+l.amount,0);
+          const amount=s.ledger.filter(l=>l.managerId===m.id&&l.competition==="fpl"&&Number(l.round)===job.round&&(l.type===type||type==="beef_win"&&l.type==="beef_win_reversal")&&Number.isFinite(l.amount)).reduce((sum,l)=>sum+l.amount,0);
           earnings+=amount;lines.push(label+": "+notificationMoney(amount));
         }
-        lines.push("Total recorded prize credits: "+notificationMoney(earnings)+".");
+        lines.push("Total net recorded prize credits: "+notificationMoney(earnings)+".");
         if(nextDeadline)lines.push("Next deadline — GW"+nextDeadline.id+": "+new Date(nextDeadline.deadline_time).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"})+".");
         lines.push(...upcomingPredictionReminder(s,nextDeadline,m.id));
       }
@@ -385,7 +385,7 @@ function weeklyResultDetails(s,round){
         const details=paid.map(id=>{
           const sc=(s.scores||[]).find(x=>x.managerId===id&&x.competition==="fpl"&&Number(x.round)===round&&x.isFinal&&x.source==="official-fpl"&&!x.simulated);
           const cap=(sc?.picks||sc?.extra?.picks||[]).find(p=>p.multiplier>1);
-          return cap&&Number.isFinite(cap.points)?name(id)+": "+(cap.name||"Captain")+" — "+cap.points+" raw FPL pts":null;
+          return cap&&Number.isFinite(cap.points)?name(id)+": "+(cap.name||"Captain")+" — "+cap.points+" raw FPL pts ("+(cap.points*cap.multiplier)+" captaincy pts)":null;
         });
         if(details.length&&details.every(Boolean))lines.push("Captaincy showdown: "+details.join("; ")+".");
         if(Number.isFinite(Number(b.prizePot)))lines.push("Distributable beef pot: "+notificationMoney(b.prizePot)+".");
@@ -6656,7 +6656,7 @@ app.post("/api/admin/cancel-beef", async (req, res) => {
   if (!beefId) return res.status(400).json({ error: "beefId required" });
 
   const ok = await cancelBeef(beefId);
-  if (!ok) return res.status(400).json({ error: "Unable to cancel beef (already cancelled or not found)" });
+  if (!ok) return res.status(400).json({ error: "Unable to cancel beef: already cancelled, not found, or settlement credits cannot be safely reconciled." });
 
   res.json({ ok: true, message: "Beef settlement undone if it was settled (reverted to accepted, winner payout reversed by deducting from wrong manager; pot available for correct settlement). House cuts untouched on settlement-undo (as they were taken at payment). For true cancel of an un-settled beef, full stake refunds + cut reversals. Re-settle correctly after via /api/admin/settle-beef if needed." });
 });
