@@ -1,6 +1,6 @@
 /* Keep simulation computation off the mobile browser's main UI thread. */
 "use strict";
-importScripts("/simulation-engine.js","/simulation-intelligence.js");
+importScripts("/simulation-engine.js?v=20261206-responsive2","/simulation-intelligence.js?v=20261206-responsive2");
 self.onmessage=event=>{
  const {action,data,options}=event.data||{};
  try{
