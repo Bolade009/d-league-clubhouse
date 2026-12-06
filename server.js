@@ -110,6 +110,10 @@ if (process.env.SMTP_HOST) {
   console.log("[env] FROM_EMAIL present:", !!process.env.FROM_EMAIL);
 }
 
+function simulationPromoText(){
+  return "⚡ CLUBHOUSE SIMULATION LAB (FPL) — Read the race before the final whistle. Simulate this GW, compare rivals and plan your next squad: "+clubhouseLink("/?sim=1");
+}
+function simulationNoticeText(lines){return [...lines,simulationPromoText()].join("\n\n");}
 async function sendEmail(to, subject, text) {
   if (!mailer || !to) return false;
   try {
@@ -117,7 +121,7 @@ async function sendEmail(to, subject, text) {
       from: process.env.FROM_EMAIL || ADMIN_EMAIL,
       to,
       subject,
-      text
+      text: simulationNoticeText([text])
     });
     console.log(`[email] Sent to ${to}: ${subject}`);
     return true;
@@ -147,7 +151,7 @@ function notificationHtml({title, label = "OFFICIAL CLUBHOUSE COMMUNICATION", li
   const bg = competition === "ucl" ? "#0B1742" : "#0A101C";
   const url = link || process.env.RENDER_EXTERNAL_URL || "https://d-league-clubhouse.onrender.com";
   const statHtml = stats.map(([name,value]) => '<td style="padding:12px;background:#18243A;color:white;border:3px solid '+bg+'"><span style="font-size:12px;color:#B6C3D5">'+esc(name)+'</span><br><strong style="font-size:22px;color:'+accent+'">'+esc(value)+'</strong></td>').join("");
-  return '<!doctype html><html><body style="margin:0;background:#eef1f5;font-family:Arial,sans-serif"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:20px 8px"><table role="presentation" width="100%" style="max-width:580px;background:'+bg+';color:white;border-radius:12px"><tr><td style="padding:26px"><div style="font-weight:bold;font-size:22px">D LEAGUE <span style="color:'+accent+';font-size:12px">CLUBHOUSE</span></div><hr style="border:0;border-top:1px solid #35415B;margin:22px 0"><div style="color:'+accent+';font-size:12px;letter-spacing:2px;text-align:center">'+esc(label)+'</div>'+(winner?'<div style="font-size:68px;text-align:center;padding:12px">&#127942;</div>':'')+'<h1 style="font-size:27px;text-align:center;line-height:1.2">'+esc(title)+'</h1><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>'+statHtml+'</tr></table>'+lines.map(line=>line?'<p style="color:#DCE4F1;font-size:15px;line-height:1.6">'+esc(line)+'</p>':'').join("")+'<p style="text-align:center;margin:28px 0"><a href="'+esc(url)+'" style="background:'+accent+';color:#101827;font-weight:bold;text-decoration:none;display:inline-block;padding:14px 24px;border-radius:5px">OPEN CLUBHOUSE</a></p><hr style="border:0;border-top:1px solid #35415B"><p style="text-align:center;font-size:12px;color:#AAB7CC">D League Clubhouse | Official competition communication</p></td></tr></table></td></tr></table></body></html>';
+  return '<!doctype html><html><body style="margin:0;background:#eef1f5;font-family:Arial,sans-serif"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:20px 8px"><table role="presentation" width="100%" style="max-width:580px;background:'+bg+';color:white;border-radius:12px"><tr><td style="padding:26px"><div style="font-weight:bold;font-size:22px">D LEAGUE <span style="color:'+accent+';font-size:12px">CLUBHOUSE</span></div><hr style="border:0;border-top:1px solid #35415B;margin:22px 0"><div style="color:'+accent+';font-size:12px;letter-spacing:2px;text-align:center">'+esc(label)+'</div>'+(winner?'<div style="font-size:68px;text-align:center;padding:12px">&#127942;</div>':'')+'<h1 style="font-size:27px;text-align:center;line-height:1.2">'+esc(title)+'</h1><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>'+statHtml+'</tr></table>'+lines.map(line=>line?'<p style="color:#DCE4F1;font-size:15px;line-height:1.6">'+esc(line)+'</p>':'').join("")+'<div style="margin:22px 0;padding:16px;border:1px solid #35415B;background:#14251E;border-radius:8px"><div style="font-weight:bold;color:#73F5AE">⚡ CLUBHOUSE SIMULATION LAB (FPL)</div><p style="font-size:14px;color:#DCE4F1">Read the race before the final whistle. Simulate this GW, compare rivals and plan your next squad.</p><a href="'+esc(clubhouseLink("/?sim=1"))+'" style="color:#73F5AE;font-weight:bold">OPEN SIMULATION LAB</a></div><p style="text-align:center;margin:28px 0"><a href="'+esc(url)+'" style="background:'+accent+';color:#101827;font-weight:bold;text-decoration:none;display:inline-block;padding:14px 24px;border-radius:5px">OPEN CLUBHOUSE</a></p><hr style="border:0;border-top:1px solid #35415B"><p style="text-align:center;font-size:12px;color:#AAB7CC">D League Clubhouse | Official competition communication</p></td></tr></table></td></tr></table></body></html>';
 }
 function notificationMoney(amount) {
   return "₦" + Number(amount).toLocaleString("en-NG", {maximumFractionDigits:2});
@@ -190,7 +194,13 @@ function queueWhatsAppNotice(key,title,build,at=null){
     if(persisted?.settings?.whatsappReceipts?.[id]?.status!=="sending"){console.warn("[whatsapp] reservation not persisted");return;}
     let status="unknown",providerId=null;
     try{
-      const message=["*DLEAGUE CLUBHOUSE MESSENGER*","*"+String(title)+"*",...lines,"— DLeague Clubhouse"].join("\n\n").slice(0,12000);
+      const promo="⚡ *SIMULATION LAB (FPL)* — Know your odds, test your squad. "+clubhouseLink("/?sim=1");
+      const head=["*DLEAGUE CLUBHOUSE MESSENGER*","*"+String(title)+"*"];
+      const tail=[promo,"— DLeague Clubhouse"];
+      const max=key.startsWith("round:")?3500:12000;
+      const budget=max-head.join("\n\n").length-tail.join("\n\n").length-4;
+      const body=lines.join("\n\n").length>budget?compactRecap(lines,budget):lines;
+      const message=[...head,...body,...tail].join("\n\n");
       const response=await fetch(config.url+"/waInstance"+config.instance+"/sendMessage/"+config.token,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chatId:config.group,message,linkPreview:true}),signal:AbortSignal.timeout(10000),redirect:"error"});
       if(response.ok){const data=await response.json();if(typeof data.idMessage==="string"&&data.idMessage){status="accepted";providerId=data.idMessage;}}
       else if(response.status>=400&&response.status<500)status="rejected";
@@ -355,7 +365,7 @@ function queueCompetitionNotice(job) {
       if(job.kind==="round"&&comp==="fpl"&&lines.join("\n\n").length>5500)lines.splice(0,lines.length,...compactRecap(lines,5500));
       const subject = job.kind==="round"&&comp==="fpl"?"🏆 DLeague | GW"+job.round+" — The Final Whistle: Winners, Beefs, H2H & Next GW":won ? "🏆 DLeague | "+label+" — Winner" : "DLeague | "+label+" — Official results";
       try {
-        await mailer.sendMail({to:m.email,subject,text:lines.join("\n\n"),html:notificationHtml({title,label,lines,stats,winner:won,competition:comp}),notificationKey:key});
+        await mailer.sendMail({to:m.email,subject,text:simulationNoticeText(lines),html:notificationHtml({title,label,lines,stats,winner:won,competition:comp}),notificationKey:key});
         await rememberNotice(key);
         console.log("[notifications] accepted "+key);
       } catch(e) { console.warn("[notifications] send failed "+key+" "+String(e.message).slice(0,120)); }
@@ -624,7 +634,7 @@ function queueInformationalNotice(job,settlement=false) {
       const key="dleague-"+crypto.createHash("sha256").update([s.settings.seasonName,job.key,email].join("|")).digest("hex");
       if(noticeAlreadySent(key,s))continue;
       try{
-        await mailer.sendMail({to:email,subject:item.subject,text:item.lines.join("\n\n"),html:notificationHtml(item),notificationKey:key});
+        await mailer.sendMail({to:email,subject:item.subject,text:simulationNoticeText(item.lines),html:notificationHtml(item),notificationKey:key});
         await rememberNotice(key);
         console.log("[notifications] accepted "+key);
       }catch(e){console.warn("[notifications] send failed "+key);}
@@ -1956,7 +1966,7 @@ async function notifyAdminOfJoinRequest(join) {
         to: join.email,
         bcc: ADMIN_EMAIL,
         subject,
-        text
+        text: simulationNoticeText([text])
       });
       console.log("[email] Join notification sent to", join.email);
     } catch (e) {
@@ -3582,6 +3592,7 @@ async function syncFPLInternal(roundsToSync = null) {
               teamColor: info.teamColor || '#4B5563',
               position: p.position,
               multiplier: p.multiplier,
+              isVice: p.is_vice_captain === true,
               points: pickPoints[p.element] != null ? pickPoints[p.element] : null
             };
           });
@@ -4657,7 +4668,7 @@ app.post("/api/admin/add-manager", async (req, res) => {
         from: process.env.FROM_EMAIL || ADMIN_EMAIL,
         to: email,
         subject: "D League Clubhouse - Welcome! Your Access Code",
-        text: `Hi ${name},\n\nYour join request has been approved.\n\nLogin with:\nEmail: ${email}\nAccess Code: ${accessCode}\n\nFPL Club: ${fplClubName || ''}\n\nWelcome to the D League Clubhouse!`
+        text: `Hi ${name},\n\nYour join request has been approved.\n\nLogin with:\nEmail: ${email}\nAccess Code: ${accessCode}\n\nFPL Club: ${fplClubName || ''}\n\nWelcome to the D League Clubhouse!\n\n${simulationPromoText()}`
       });
     } catch (e) {
       console.error("Failed to send access code email:", e.message);
@@ -6936,6 +6947,18 @@ app.get("/api/standings", async (req, res) => {
     if (ids.fplClassic) fetchFplLeagueStandings(ids.fplClassic, false).catch(() => {});
     if (ids.fplH2h) fetchFplLeagueStandings(ids.fplH2h, true).catch(() => {});
   });
+});
+
+// Simulation Lab: separate, authenticated, read-only FPL analytics.
+const {makeSimulationProvider}=require("./simulation-data");
+const simulationSnapshot=makeSimulationProvider({fetchJSON:safeFetchJSON,base:FPL_BASE});
+app.get("/api/fpl/simulation",async(req,res)=>{
+ const viewer=getAuthenticatedManager(req);
+ if(!viewer)return res.status(401).json({error:"Login required"});
+ if(!isFullyPaidFor(viewer,"fpl"))return res.status(403).json({error:"FPL membership required"});
+ res.set("Cache-Control","private, no-store");
+ try{const data=await simulationSnapshot(getStore(),viewer.id);return res.json(data);}
+ catch(e){return res.status(503).json({error:"Simulation data is not ready. Please try again after the normal FPL sync."});}
 });
 
 app.get("/api/manager/:id/full", async (req, res) => {
