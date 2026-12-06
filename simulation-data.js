@@ -52,7 +52,7 @@ function makeSimulationProvider({fetchJSON,base,ttl=120000,clock=Date.now}){
    const category=String(sp.target||"").replace(/^preset:/,"");if(categories.has(category))contests.push({kind:"Sponsored award",category,ids:squads.map(x=>x.id),prize:Number(sp.netAmount)});
   }
   const predictions=(s.settings.predictions||[]).filter(p=>Number(p.round)===round&&["locked","settled"].includes(p.status)&&p.answerType==="player"&&Array.isArray(p.choices)).map(p=>({
-   title:String(p.title||"Prediction of the week").slice(0,180),prize:Number(p.prize)||0,choices:p.choices.filter(x=>/^\\d+$/.test(String(x.id))).map(x=>({id:Number(x.id),label:String(x.label).slice(0,100)})),
+   title:String(p.title||"Prediction of the week").slice(0,180),prize:Number(p.prize)||0,choices:p.choices.filter(x=>/^\d+$/.test(String(x.id))).map(x=>({id:Number(x.id),label:String(x.label).slice(0,100)})),
    votes:(p.votes||[]).filter(v=>v.managerId===viewerId).map(v=>{const at=Date.parse(v.at),dl=Date.parse(p.deadlineAt),ko=Date.parse(v.adminLateKickoffAt);return {answer:String(v.text||"").slice(0,100),eligible:Number.isFinite(at)&&Number.isFinite(dl)&&(at<dl||v.enteredByAdmin===true&&v.adminLateApproved===true&&Number.isFinite(ko)&&at<ko&&typeof v.adminLateReason==="string"&&!!v.adminLateReason.trim())};})
   }));
   const actuals=(s.scores||[]).filter(sc=>sc.managerId===viewerId&&sc.competition==="fpl"&&sc.isFinal===true&&sc.source==="official-fpl"&&!sc.simulated&&Number.isFinite(sc.points)).map(sc=>({round:Number(sc.round),points:sc.points}));
