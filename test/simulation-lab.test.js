@@ -34,7 +34,9 @@ test("read-only provider returns an allowlist, excludes unpaid managers and cach
  assert.equal(simulationSquads(s,14).length,2);
  const d=data();let calls=0;const fetchJSON=async url=>{calls++;if(url.includes("bootstrap"))return {events:[{id:14,is_current:true}],elements:d.players.map(p=>({id:p.id,web_name:p.name,team:p.team,element_type:p.type,form:p.form,points_per_game:p.ppg,minutes:p.minutes,status:p.status})),teams:[{id:1,short_name:"AAA"}]};if(url.includes("/live/"))return {elements:d.live.map(p=>({id:p.id,stats:{total_points:p.points,minutes:p.minutes}}))};return [{id:1,event:url.endsWith("15")?15:14,team_h:1,team_a:2}];};
  const provider=makeSimulationProvider({fetchJSON,base:"https://example.test",clock:()=>1760000000000});
- const before=JSON.stringify(s),result=await provider(s,"a");await provider(s,"b");
+ s.settings.predictions=[{round:14,status:"locked",answerType:"player",choices:[{id:"6",label:"P6"},{id:"invalid",label:"Invalid"}],votes:[{managerId:"a",text:"P6",at:"2026-12-05T09:00:00Z"}],deadlineAt:"2026-12-05T11:00:00Z"}];
+ const before=JSON.stringify(s),result=await provider(s,"a");
+ assert.equal(result.predictions.length,1);assert.deepEqual(result.predictions[0].choices,[{id:6,label:"P6"}]);assert.equal(result.predictions[0].votes[0].eligible,true);await provider(s,"b");
  assert.equal(calls,5);assert.equal(JSON.stringify(s),before);assert.equal(result.squads.length,2);assert.equal(result.h2h.length,1);
  assert.ok(!/secret|accessCode|payoutDetails|teamId|ledger|reference/.test(JSON.stringify(result)));
 });
