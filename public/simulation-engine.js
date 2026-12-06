@@ -6,7 +6,7 @@ const normal=r=>Math.sqrt(-2*Math.log(Math.max(1e-9,r())))*Math.cos(2*Math.PI*r(
 function complete(s,players){const p=s.picks||[];return p.length===15&&new Set(p.map(x=>x.element)).size===15&&new Set(p.map(x=>x.position)).size===15&&p.every(x=>players.has(x.element)&&x.position>=1&&x.position<=15&&Number.isInteger(x.position)&&Number.isInteger(x.multiplier)&&x.multiplier>=0&&x.multiplier<=3);}
 function makePlayerModels(data,mode,now){
  const next=mode==="next",fixtures=next?data.nextFixtures:data.fixtures,live=new Map((data.live||[]).map(x=>[x.id,x]));
- if(!Array.isArray(fixtures)||(!next&&!data.live))throw Error("Official fixture or live player data unavailable.");
+ if(!Array.isArray(fixtures)||!fixtures.length||(!next&&!data.live))throw Error("Official fixture or live player data unavailable.");
  const byTeam=new Map();
  for(const f of fixtures){for(const [id,home,diff] of [[f.home,true,f.homeDifficulty],[f.away,false,f.awayDifficulty]]){if(!byTeam.has(id))byTeam.set(id,[]);byTeam.get(id).push({f,home,diff});}}
  return new Map(data.players.map(p=>{
