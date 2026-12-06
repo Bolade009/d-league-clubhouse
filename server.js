@@ -715,7 +715,16 @@ app.use(express.json({ limit: REQUEST_BODY_LIMIT,verify:(req,res,buf)=>{if(req.o
 app.use(express.urlencoded({ extended: false, limit: REQUEST_BODY_LIMIT }));
 
 // Serve frontend
-app.use(express.static(path.join(BASE_DIR, "public"), { maxAge: IS_PRODUCTION ? "1h" : 0 }));
+app.use(express.static(path.join(BASE_DIR, "public"), {
+  maxAge: IS_PRODUCTION ? "1h" : 0,
+  setHeaders(res, filePath) {
+    // HTML and executable/style assets must revalidate on every navigation.
+    // Leave image and media caching unchanged; never alter session/backup storage.
+    if (/\.(?:html|js|css)$/i.test(filePath)) {
+      res.setHeader("Cache-Control", "no-cache, must-revalidate");
+    }
+  }
+}));
 
 // Ensure data dir
 if (!fsSync.existsSync(DATA_DIR)) {
@@ -7722,6 +7731,7 @@ app.get("/share/prediction", async (req, res) => {
 
 // Catch all for SPA
 app.get("*", (req, res) => {
+  res.setHeader("Cache-Control", "no-cache, must-revalidate");
   res.sendFile(path.join(BASE_DIR, "public", "index.html"));
 });
 
