@@ -10,7 +10,7 @@ function simulationSquads(s,round){
   return {id:m.id,name:String(m.displayName||"Manager").slice(0,100),club:String(m.fplClubName||"").slice(0,100),teamId:String(m.fpl.teamId),
    points:Number.isFinite(sc?.points)?sc.points:null,source:sc?.source||null,final:sc?.isFinal===true&&sc?.source==="official-fpl",updatedAt:sc?.updatedAt||null,
    chip:sc?.activeChip||sc?.extra?.activeChip||null,transferCost:Math.max(0,Number(sc?.transferCost)||0),picks,
-   priorTotal:prior.length===round-1?prior.reduce((n,x)=>n+x.points-Math.max(0,Number(x.transferCost)||0),0):null};
+   priorTotal:prior.length===round-1&&new Set(prior.map(x=>Number(x.round))).size===round-1?prior.reduce((n,x)=>n+x.points-Math.max(0,Number(x.transferCost)||0),0):null};
  });
 }
 function makeSimulationProvider({fetchJSON,base,ttl=120000,clock=Date.now}){
@@ -27,7 +27,7 @@ function makeSimulationProvider({fetchJSON,base,ttl=120000,clock=Date.now}){
   const requests=[get("bootstrap","/bootstrap-static/"),get("fixtures:"+round,"/fixtures/?event="+round),get("live:"+round,"/event/"+round+"/live/")];
   if(round<38)requests.push(get("fixtures:"+(round+1),"/fixtures/?event="+(round+1)));
   const [boot,fixtures,live,next]=await Promise.all(requests);
-  if(!Array.isArray(boot?.data?.elements)||!Array.isArray(boot?.data?.events)||!Array.isArray(fixtures?.data))throw Error("Official FPL fixture and player data unavailable. Try again.");
+  if(!Array.isArray(boot?.data?.elements)||!Array.isArray(boot?.data?.teams)||!Array.isArray(boot?.data?.events)||!Array.isArray(fixtures?.data)||!fixtures.data.length||fixtures.data.some(f=>Number(f.event)!==round))throw Error("Official FPL fixture and player data unavailable. Try again.");
   const current=boot.data.events.find(e=>e.is_current===true);
   if(current&&Number(current.id)!==round)throw Error("Clubhouse gameweek is awaiting sync. Try again after the normal refresh.");
   const players=boot.data.elements.map(p=>({id:p.id,name:String(p.web_name||"Player").slice(0,80),team:p.team,type:p.element_type,form:Number(p.form),ppg:Number(p.points_per_game),minutes:p.minutes,starts:p.starts,status:p.status,chanceNext:p.chance_of_playing_next_round,chanceThis:p.chance_of_playing_this_round,cost:p.now_cost,xgi90:Number(p.expected_goal_involvements_per_90),xgc90:Number(p.expected_goals_conceded_per_90)}));
@@ -39,7 +39,7 @@ function makeSimulationProvider({fetchJSON,base,ttl=120000,clock=Date.now}){
   for(const [a,b] of Object.entries(saved)){const ma=byTeam.get(String(a)),mb=byTeam.get(String(b));if(!ma||!mb||ma===mb)continue;const k=[ma,mb].sort().join("|");if(seen.has(k))continue;seen.add(k);pairs.push([ma,mb]);}
   const event=boot.data.events.find(e=>Number(e.id)===round);
   return {round,viewerId,asOf:new Date(clock()).toISOString(),syncAt:s.settings?.lastSyncAt||null,sourceTimes:{players:boot.at,fixtures:fixtures.at,live:live?.at||null,next:next?.at||null},
-   final:event?.finished===true&&event?.data_checked!==false,players,teams,fixtures:safeFixtures(fixtures.data),nextFixtures:safeFixtures(next?.data),live:liveRows,squads:squads.map(({teamId,...m})=>m),h2h:pairs,eligibleCount:(s.managers||[]).filter(m=>(s.payments||[]).some(p=>p.managerId===m.id&&p.competition==="fpl"&&p.status==="confirmed")).length};
+   final:event?.finished===true&&event?.data_checked!==false,players,teams,fixtures:safeFixtures(fixtures.data),nextFixtures:Array.isArray(next?.data)&&next.data.every(f=>Number(f.event)===round+1)?safeFixtures(next.data):null,live:liveRows,squads:squads.map(({teamId,...m})=>m),h2h:pairs,eligibleCount:(s.managers||[]).filter(m=>(s.payments||[]).some(p=>p.managerId===m.id&&p.competition==="fpl"&&p.status==="confirmed")).length};
  };
 }
 module.exports={simulationSquads,makeSimulationProvider};
