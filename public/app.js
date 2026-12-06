@@ -744,8 +744,8 @@ function renderProminentFeatures() {
     <div class="grid grid-cols-1 md:grid-cols-4 gap-3 text-sm">
       ${currentLeagueMode !== 'ucl' ? `<button onclick="showBeefModal()" class="py-3 bg-purple-600 hover:bg-purple-700 text-white font-black rounded-2xl text-base active:scale-[0.98]">⚔️ Start a Beef</button>` : ''}
       <button onclick="showPersonaQuiz()" class="py-3 bg-[#003322] hover:bg-green-900 text-[#00ff85] font-black rounded-2xl text-base active:scale-[0.98]">Know Your Manager persona</button>
-      <button onclick="showLineupAndSim()" class="py-3 bg-[#ffaa00] hover:bg-yellow-600 text-black font-black rounded-2xl text-base active:scale-[0.98]">Simulate next game week</button>
-      <button onclick="showLiveProjection()" class="py-3 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-2xl text-base active:scale-[0.98]">Live GW: ${liveProj}</button>
+      <button onclick="showLineupAndSim()" class="py-3 bg-[#ffaa00] hover:bg-yellow-600 text-black font-black rounded-2xl text-base active:scale-[0.98]">🔮 Plan Next GW</button>
+      <button onclick="window.openClubhouseSimulation(\'current\')" class="py-3 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-2xl text-base active:scale-[0.98]">⚡ Live Simulator: ${liveProj}</button>
     </div>
     <div class="mt-2 text-[10px] text-[#888] text-center">find out what kind of manager you are • Live = API current player stats • Simulate = what you may get</div>
   `;
@@ -753,19 +753,8 @@ function renderProminentFeatures() {
 }
 
 function showLineupAndSim() {
-  // Make simulation & share card prominent and easy
-  const select = $('lineup-manager-select');
-  if (select && currentManager) {
-    select.value = currentManager.id;
-    if (typeof loadAndRenderLineup === 'function') {
-      loadAndRenderLineup(currentManager.id, $('lineup-viewer'));
-    }
-  }
-  // Trigger the sim button if present
-  setTimeout(() => {
-    const sim = document.querySelector('button[onclick*="simulateNextGW"]');
-    if (sim) sim.click();
-  }, 300);
+  if(typeof window.openClubhouseSimulation==="function")window.openClubhouseSimulation("next");
+  else alert("Simulation Lab is unavailable. Refresh the Clubhouse.");
 }
 
 function showLiveProjection() {
@@ -3461,8 +3450,8 @@ async function loadAndRenderLineup(managerId, container) {
     // SUPERPOWER: Simulate Next GW based on current/prev performance (for planning + bragging)
     const simBtn = document.createElement('button');
     simBtn.className = 'mt-2 px-3 py-1 text-xs bg-[#112211] border border-[#00ff85] rounded hover:bg-[#003322]';
-    simBtn.textContent = 'Simulate next game week';
-    simBtn.onclick = () => simulateNextGW(data, recent, container);
+    simBtn.textContent = isUclMode ? 'Simulate next game week' : 'Open FPL Simulation Lab';
+    simBtn.onclick = () => isUclMode ? simulateNextGW(data, recent, container) : window.openClubhouseSimulation('current',managerId===currentManager?.id?null:managerId);
     container.appendChild(simBtn);
 
     // Bragging rights: actual GW/MD league winner for the mode the manager is in (FPL vs UCL)
