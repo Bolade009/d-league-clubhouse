@@ -352,6 +352,7 @@ function queueCompetitionNotice(job) {
         lines.push(...upcomingPredictionReminder(s,nextDeadline,m.id));
       }
       if(won) stats.push(["PRIZE CREDITED",notificationMoney(totals.get(m.id))]);
+      if(job.kind==="round"&&comp==="fpl"&&lines.join("\n\n").length>5500)lines.splice(0,lines.length,...compactRecap(lines,5500));
       const subject = job.kind==="round"&&comp==="fpl"?"🏆 DLeague | GW"+job.round+" — The Final Whistle: Winners, Beefs, H2H & Next GW":won ? "🏆 DLeague | "+label+" — Winner" : "DLeague | "+label+" — Official results";
       try {
         await mailer.sendMail({to:m.email,subject,text:lines.join("\n\n"),html:notificationHtml({title,label,lines,stats,winner:won,competition:comp}),notificationKey:key});
@@ -425,9 +426,9 @@ async function fetchRecapCompetition(s,round,events,fetchJSON=safeFetchJSON){
     if(!winner||winner!==a&&winner!==b)return null;
     const side=winner===a?1:2,other=side===1?2:1;
     if(!key(m["entry_"+other+"_entry"])&&!isBye(m,other))return null;
-    const scores=Number.isFinite(m.entry_1_points)&&Number.isFinite(m.entry_2_points)?m.entry_1_points+"–"+m.entry_2_points:null;
+    const scores=Number.isFinite(m.entry_1_points)&&Number.isFinite(m.entry_2_points)?m["entry_"+side+"_points"]+"–"+m["entry_"+other+"_points"]:null;
     if(!scores&&!isBye(m,other))return null;
-    return {winner,loser:key(m["entry_"+other+"_entry"]),winnerName:label(m,side),loserName:label(m,other),score:scores,bye:isBye(m,other),m};
+    return {winner,loser:key(m["entry_"+other+"_entry"]),winnerName:label(m,side),loserName:label(m,other),score:scores,bye:isBye(m,other),tied:Number.isFinite(m.entry_1_points)&&m.entry_1_points===m.entry_2_points,m};
   };
   const complete=Array.isArray(current)&&current.length>0&&current.every(m=>result(m));
   const resolved=complete?current.map(result):[];
@@ -446,13 +447,14 @@ async function fetchRecapCompetition(s,round,events,fetchJSON=safeFetchJSON){
     }
     if(round===38&&resolved.length===1){
       const r=resolved[0];
-      return [...base,"🏆 CUP CHAMPION: "+r.winnerName+" | Runner-up: "+r.loserName+" | "+r.score];
+      const id=managerId?[...managers].find(([,m])=>m.id===managerId)?.[0]:null;
+      return [...base,"🏆 CUP CHAMPION: "+r.winnerName+" | Runner-up: "+r.loserName+" | "+r.score+(r.tied?" (official tie-break)":""),...(id===r.winner?["Congratulations — you are the cup champion!"]:id===r.loser?["You finished as cup runner-up."]:[])];
     }
     if(!managerId)return [...base,"GW"+round+": "+resolved.length+" ties resolved; "+resolved.filter(r=>r.loser).length+" eliminated.",...resolved.slice(0,3).map(r=>r.winnerName+(r.bye?" — bye": " advances vs "+r.loserName+" ("+r.score+")")), ...(resolved.length>3?["More cup results in official FPL."]:[]),nextRows.length?"Next draw available in FPL.":"Next draw pending."];
     const id=[...managers].find(([,m])=>m.id===managerId)?.[0];
     const r=resolved.find(r=>r.winner===id||r.loser===id);
-    if(r?.winner===id)return [...base,r.bye?"You advanced via a confirmed bye.":"YOU ADVANCE! "+r.winnerName+" beat "+r.loserName+" ("+r.score+").",nextText(id)];
-    if(r?.loser===id)return [...base,"Cup journey ends this round. "+r.winnerName+" beat "+r.loserName+" ("+r.score+")."];
+    if(r?.winner===id)return [...base,r.bye?"You advanced via a confirmed bye.":"YOU ADVANCE! "+r.winnerName+" defeated "+r.loserName+" ("+r.score+(r.tied?", official tie-break":"")+").",nextText(id)];
+    if(r?.loser===id)return [...base,"Cup journey ends this round. "+r.winnerName+" defeated "+r.loserName+" ("+r.score+(r.tied?", official tie-break":"")+")."];
     return [...base,"No confirmed cup result for your entry this GW.",...(findNext(id)?[nextText(id)]:[])];
   }};
 }
@@ -460,8 +462,19 @@ function compactRecap(lines,max=3500){
   // Keep all headings and essential sections; shorten only oversized line groups, then link out.
   const clean=lines.map(x=>String(x||"").replace(/[\r\n]+/g," "));
   if(clean.join("\n\n").length<=max)return clean;
-  const per=Math.max(45,Math.floor((max-150)/Math.max(1,clean.length))-2);
-  return [...clean.map(x=>x.length>per?x.slice(0,per-1)+"…":x),"Full details: "+clubhouseLink()];
+  const footer="Full details: "+clubhouseLink();
+  // Prefer complete lines, retain the deadline and links, and cap the actual result.
+  const critical=x=>/^[🏆⚔️🔥🎯💎💰📊🏅🚨]/u.test(x)||/^Next deadline|^Total net|^Your position|^https?:/i.test(x);
+  const selected=clean.map((x,i)=>({x,i,priority:critical(x)?0:1}));
+  let budget=max-footer.length-4;
+  const kept=[];
+  for(const item of selected.sort((a,b)=>a.priority-b.priority||a.i-b.i)){
+    if(budget<48)break;
+    const limit=Math.min(item.priority===0?320:210,budget-2);
+    const x=item.x.length>limit?item.x.slice(0,limit-1)+"…":item.x;
+    kept.push({x,i:item.i});budget-=x.length+2;
+  }
+  return [...kept.sort((a,b)=>a.i-b.i).map(x=>x.x),footer];
 }
 function weeklyResultDetails(s,round){
   const name=id=>s.managers.find(m=>m.id===id)?.displayName||"Manager";
