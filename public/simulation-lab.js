@@ -50,12 +50,13 @@ window.openClubhouseSimulation=async function(initialMode="current",compareIniti
   function updateTransfers(){const old=players.get(Number(replace.value));options(add,[["","Select replacement"],...data.players.filter(p=>old&&p.type===old.type&&!ownPicks.some(x=>x.element===p.id)&&p.status!=="u").sort((a,b)=>(b.form||0)-(a.form||0)).map(p=>[p.id,p.name+" • "+(p.cost/10).toFixed(1)+"m • form "+(p.form??"—")])],add.value);updateSwaps();}
   replace.onchange=updateTransfers;add.onchange=updateSwaps;swapIn.onchange=updateCaptains;swapOut.onchange=updateCaptains;captain.onchange=updateCaptains;updateTransfers();
   const price=el("input","w-full p-2 bg-[#111] rounded-xl border border-[#333] text-white");price.type="number";price.min="3.5";price.max="20";price.step="0.1";price.placeholder="e.g. 8.0";
-  planner.append(field("Maximum affordable incoming player price (£m; enter selling price + available bank)",price));
+  const optOut=select();options(optOut,[["","All players (price ceiling only)"],...ownPicks.map(p=>[p.element,names(p.element)])],"");planner.append(field("Optimizer outgoing player (optional)",optOut),field("Incoming price ceiling (£m; for a selected outgoing player use selling price + bank)",price));
   const swingBox=el("div","grid grid-cols-1 md:grid-cols-2 gap-2"),swingPlayer=select(),swingDelta=select();
   options(swingPlayer,[["","No hypothetical event"],...data.players.filter(p=>data.fixtures.some(f=>!f.finished&&!f.provisional&&(f.home===p.team||f.away===p.team))&&data.squads.some(s=>s.picks.some(x=>x.element===p.id))).sort((a,b)=>a.name.localeCompare(b.name)).map(p=>[p.id,p.name])],"");
   options(swingDelta,[["3","+3 points (e.g. assist)"],["4","+4 points"],["5","+5 points"],["6","+6 points"],["-2","−2 points"],["10","+10 points"]],"3");
   append(swingBox,field("Live rank swing: choose player",swingPlayer),field("Extra raw FPL points (illustrative)",swingDelta));root.append(swingBox);
   const output=el("div","space-y-3"),extra=el("div","space-y-3");let latestPlan=null;
+  function readPlan(){if(mode.value!=="next"||!own)return null;if(Boolean(replace.value)!==Boolean(add.value)||Boolean(swapIn.value)!==Boolean(swapOut.value))throw Error("Complete both fields of any transfer or lineup swap.");return {replace:Number(replace.value),add:Number(add.value),swapIn:Number(swapIn.value),swapOut:Number(swapOut.value),captain:Number(captain.value),vice:Number(vice.value),chip:chip.value,hit:Number(hit.value)};}
   const runButton=btn("Run 1,000 scenarios",()=>render());root.append(runButton,output);
   const intelligenceButton=btn("Run advanced intelligence",()=>renderIntelligence());root.append(intelligenceButton,extra);
   function renderIntelligence(){
@@ -65,9 +66,9 @@ window.openClubhouseSimulation=async function(initialMode="current",compareIniti
     const I=window.ClubhouseIntelligence;if(!I)throw Error("Refresh to load the intelligence engine.");
     extra.replaceChildren();
     if(mode.value==="next"){
-      const a=I.analyze(data,{plan:latestPlan,maxPrice:price.value?Number(price.value):null,hit:Math.max(0,Number(hit.value)||0)});
+      const a=I.analyze(data,{plan:readPlan(),maxPrice:price.value?Number(price.value):null,outId:Number(optOut.value)||null,hit:Math.max(0,Number(hit.value)||0)});
       if(!a)throw Error("A complete permanent squad and next fixture schedule are required.");
-      append(extra,el("h3","font-bold text-[#00ff85]","🎯 CAPTAIN OPTIMIZER"),table(a.captains.slice(0,5).map(x=>[x.name,n1(x.points),(x.gain>=0?"+":"")+n1(x.gain)]),["Captain","Squad xPts","vs selected"]));
+      append(extra,el("h3","font-bold text-[#00ff85]","🎯 CAPTAIN OPTIMIZER"),table(a.captains.slice(0,5).map(x=>[x.name,x.vice,n1(x.points),(x.gain>=0?"+":"")+n1(x.gain)]),["Captain","Vice","Squad xPts","vs selected"]));
       append(extra,el("h3","font-bold text-[#00ff85]","🔁 TRANSFER OPTIMIZER"),el("p","text-xs text-[#aaa]","Shortlisted one-transfer alternatives to your selected plan; net gain assumes the entered extra hit. Confirm your actual selling price and bank in FPL."));
       if(a.transfers.length)extra.append(table(a.transfers.slice(0,5).map(x=>[x.outName+" → "+x.inName,"£"+x.cost.toFixed(1)+"m",(x.gain>=0?"+":"")+n1(x.gain)]),["Transfer","Cost","Net xPts gain"]));else extra.append(el("p","text-xs","Enter your maximum affordable price to see the legal-club, same-position shortlist."));
       append(extra,el("h3","font-bold text-[#00ff85]","📆 FIXTURE HORIZON & CHIP TIMING"),el("p","text-xs text-[#aaa]","Unchanged planned XI and captain, forecast fixture difficulty, no future transfer assumptions. Chip upside is hypothetical, not proof of availability."));
@@ -94,8 +95,7 @@ window.openClubhouseSimulation=async function(initialMode="current",compareIniti
    // Yield to the browser so the progress label paints before local compute.
    setTimeout(()=>{try{
     if(!root.isConnected)return;
-    let plan=null;if(mode.value==="next"&&own){if(Boolean(replace.value)!==Boolean(add.value)||Boolean(swapIn.value)!==Boolean(swapOut.value))throw Error("Complete both fields of any transfer or lineup swap.");
-     plan={replace:Number(replace.value),add:Number(add.value),swapIn:Number(swapIn.value),swapOut:Number(swapOut.value),captain:Number(captain.value),vice:Number(vice.value),chip:chip.value,hit:Number(hit.value)};}
+    const plan=readPlan();
     latestPlan=plan;
     const result=engine.run(data,{mode:mode.value,compareId:compare.value||null,plan,trials:1000,swing:swingPlayer.value?{id:Number(swingPlayer.value),points:Number(swingDelta.value)}:null});
     const ownRow=result.rows.find(r=>r.id===data.viewerId),rival=result.rows.find(r=>r.id===result.h2h?.id);
