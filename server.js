@@ -3582,6 +3582,7 @@ async function syncFPLInternal(roundsToSync = null) {
               teamColor: info.teamColor || '#4B5563',
               position: p.position,
               multiplier: p.multiplier,
+              isVice: p.is_vice_captain === true,
               points: pickPoints[p.element] != null ? pickPoints[p.element] : null
             };
           });
@@ -6936,6 +6937,18 @@ app.get("/api/standings", async (req, res) => {
     if (ids.fplClassic) fetchFplLeagueStandings(ids.fplClassic, false).catch(() => {});
     if (ids.fplH2h) fetchFplLeagueStandings(ids.fplH2h, true).catch(() => {});
   });
+});
+
+// Simulation Lab: separate, authenticated, read-only FPL analytics.
+const {makeSimulationProvider}=require("./simulation-data");
+const simulationSnapshot=makeSimulationProvider({fetchJSON:safeFetchJSON,base:FPL_BASE});
+app.get("/api/fpl/simulation",async(req,res)=>{
+ const viewer=getAuthenticatedManager(req);
+ if(!viewer)return res.status(401).json({error:"Login required"});
+ if(!isFullyPaidFor(viewer,"fpl"))return res.status(403).json({error:"FPL membership required"});
+ res.set("Cache-Control","private, no-store");
+ try{const data=await simulationSnapshot(getStore(),viewer.id);return res.json(data);}
+ catch(e){return res.status(503).json({error:"Simulation data is not ready. Please try again after the normal FPL sync."});}
 });
 
 app.get("/api/manager/:id/full", async (req, res) => {
