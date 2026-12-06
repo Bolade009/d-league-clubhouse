@@ -19,5 +19,20 @@ test("simulation worker dispatches all three actions and reports errors without 
  assert.equal(messages[0].result,1);assert.equal(messages[1].result,2);assert.equal(messages[2].result,3);assert.equal(messages[3].ok,false);
  assert.equal(calls[0][1].round,14);
  const js=read("public/simulation-lab.js");
- assert.ok(js.includes('new Worker("/simulation-worker.js")')&&js.includes("worker.terminate()")&&js.includes("ticket!==generation"));
+ assert.ok(js.includes('new Worker("/simulation-worker.js?v=20261206-responsive2")')&&js.includes("worker.terminate()")&&js.includes("ticket!==generation"));
+});
+
+test("frontend assets revalidate and all simulator release dependencies share the version",()=>{
+ const server=read("server.js"),html=read("public/index.html"),lab=read("public/simulation-lab.js"),worker=read("public/simulation-worker.js");
+ const version="20261206-responsive2";
+ for(const asset of ["tailwind.css","styles.css","simulation-mobile.css","app.js","simulation-engine.js","simulation-intelligence.js","simulation-lab.js"])assert.ok(html.includes("/"+asset+"?v="+version));
+ assert.ok(lab.includes("/simulation-worker.js?v="+version));
+ assert.ok(worker.includes("/simulation-engine.js?v="+version)&&worker.includes("/simulation-intelligence.js?v="+version));
+ const start=server.indexOf("app.use(express.static("),end=server.indexOf("// Ensure data dir",start),snippet=server.slice(start,end);
+ let config;new Function("app","express","path","BASE_DIR","IS_PRODUCTION",snippet)({use:()=>{}},{static:(dir,c)=>{config=c;return ()=>{};}},{join:()=>""},"",true);
+ assert.equal(config.maxAge,"1h");
+ for(const path of ["index.html","app.js","simulation-mobile.css","simulation-worker.js","other.PNG"]){
+  const headers={};config.setHeaders({setHeader:(k,v)=>headers[k]=v},path);
+  assert.equal(headers["Cache-Control"],path.endsWith("PNG")?undefined:"no-cache, must-revalidate");
+ }
 });
