@@ -487,6 +487,11 @@ async function loadAllData() {
   // Handle direct WhatsApp deep link ?beef=ID for accept/decline
   handleBeefDeepLink();
   handlePredictionDeepLink();
+  // Open simulation only after successful dashboard authentication. Do not consume other deep links.
+  if(new URLSearchParams(location.search).get("sim")==="1"){
+    const url=new URL(location.href);url.searchParams.delete("sim");history.replaceState(null,"",url.pathname+url.search+url.hash);
+    setTimeout(()=>{if(currentManager?.fplPaid&&typeof window.openClubhouseSimulation==="function"){switchLeague("fpl");window.openClubhouseSimulation("current");}},500);
+  }
 
   // Always provide an easy way to clear session from dashboard (for post-restore wrong account issues)
   const topRight = $('topbar-right');
