@@ -2,7 +2,8 @@
 module.exports = {
   content: [
     "./public/index.html",
-    "./public/app.js"
+    "./public/app.js",
+    "./public/simulation-lab.js"
   ],
   theme: {
     extend: {
