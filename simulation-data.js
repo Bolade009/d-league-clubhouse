@@ -25,8 +25,8 @@ function makeSimulationProvider({fetchJSON,base,ttl=120000,clock=Date.now}){
   const round=Number(s.settings?.currentRound?.fpl);
   if(!Number.isInteger(round)||round<1||round>38)throw Error("Current FPL gameweek unavailable");
   const requests=[get("bootstrap","/bootstrap-static/"),get("fixtures:"+round,"/fixtures/?event="+round),get("live:"+round,"/event/"+round+"/live/")];
-  if(round<38)requests.push(get("fixtures:"+(round+1),"/fixtures/?event="+(round+1)));
-  const [boot,fixtures,live,next]=await Promise.all(requests);
+  if(round<38)requests.push(get("fixtures:"+(round+1),"/fixtures/?event="+(round+1)),get("fixture-horizon","/fixtures/"));
+  const [boot,fixtures,live,next,horizon]=await Promise.all(requests);
   if(!Array.isArray(boot?.data?.elements)||!Array.isArray(boot?.data?.teams)||!Array.isArray(boot?.data?.events)||!Array.isArray(fixtures?.data)||!fixtures.data.length||fixtures.data.some(f=>Number(f.event)!==round))throw Error("Official FPL fixture and player data unavailable. Try again.");
   const current=boot.data.events.find(e=>e.is_current===true);
   if(current&&Number(current.id)!==round)throw Error("Clubhouse gameweek is awaiting sync. Try again after the normal refresh.");
@@ -38,8 +38,32 @@ function makeSimulationProvider({fetchJSON,base,ttl=120000,clock=Date.now}){
   const saved=s.settings?.h2hAutoFixtures?.[round]||{},pairs=[],seen=new Set();
   for(const [a,b] of Object.entries(saved)){const ma=byTeam.get(String(a)),mb=byTeam.get(String(b));if(!ma||!mb||ma===mb)continue;const k=[ma,mb].sort().join("|");if(seen.has(k))continue;seen.add(k);pairs.push([ma,mb]);}
   const event=boot.data.events.find(e=>Number(e.id)===round);
+  const horizons={};if(Array.isArray(horizon?.data))for(let gw=round+1;gw<=Math.min(38,round+5);gw++){
+   const rows=horizon.data.filter(f=>Number(f.event)===gw);if(rows.length)horizons[gw]=safeFixtures(rows);
+  }
+  if(Array.isArray(next?.data)&&next.data.length&&next.data.every(f=>Number(f.event)===round+1))horizons[round+1]=safeFixtures(next.data);
+  const known=new Set(squads.map(x=>x.id)),categories=new Set(["cap-clutch","bench-bandit","clean-king","mid-maestro","fwd-fury","chip-wizard","top-scorer"]);
+  const contests=[];
+  for(const b of s.beefs||[])if(Number(b.joinDeadline)===round&&b.status==="accepted"&&b.autoSettle===true&&categories.has(b.category)){
+   const ids=[...new Set([b.proposerId,...(b.opponentIds||[]),...(b.participants||[])])].filter(id=>Number(b.paidBy?.[id]?.amount)>=Number(b.stake));
+   if(ids.length>=2&&ids.every(id=>known.has(id)))contests.push({kind:"Beef",category:b.category,ids,prize:Number(b.prizePot)||0});
+  }
+  for(const sp of s.sponsorships||[])if(Number(sp.round)===round&&sp.status==="active"&&Number(sp.netAmount)>0){
+   const category=String(sp.target||"").replace(/^preset:/,"");if(categories.has(category))contests.push({kind:"Sponsored award",category,ids:squads.map(x=>x.id),prize:Number(sp.netAmount)});
+  }
+  const predictions=(s.settings.predictions||[]).filter(p=>Number(p.round)===round&&["locked","settled"].includes(p.status)&&p.answerType==="player"&&Array.isArray(p.choices)).map(p=>({
+   title:String(p.title||"Prediction of the week").slice(0,180),prize:Number(p.prize)||0,choices:p.choices.filter(x=>/^\\d+$/.test(String(x.id))).map(x=>({id:Number(x.id),label:String(x.label).slice(0,100)})),
+   votes:(p.votes||[]).filter(v=>v.managerId===viewerId).map(v=>{const at=Date.parse(v.at),dl=Date.parse(p.deadlineAt),ko=Date.parse(v.adminLateKickoffAt);return {answer:String(v.text||"").slice(0,100),eligible:Number.isFinite(at)&&Number.isFinite(dl)&&(at<dl||v.enteredByAdmin===true&&v.adminLateApproved===true&&Number.isFinite(ko)&&at<ko&&typeof v.adminLateReason==="string"&&!!v.adminLateReason.trim())};})
+  }));
+  const actuals=(s.scores||[]).filter(sc=>sc.managerId===viewerId&&sc.competition==="fpl"&&sc.isFinal===true&&sc.source==="official-fpl"&&!sc.simulated&&Number.isFinite(sc.points)).map(sc=>({round:Number(sc.round),points:sc.points}));
+  const viewerHistory=(s.scores||[]).filter(sc=>sc.managerId===viewerId&&sc.competition==="fpl"&&sc.isFinal===true&&!sc.simulated&&Number(sc.round)<=round&&sc.activeChip).map(sc=>({round:Number(sc.round),chip:sc.activeChip}));
+  const own=squads.find(m=>m.id===viewerId); // Free Hit squad is temporary; never silently treat it as a permanent squad.
+  if(own?.chip==="freehit"){
+   const prior=(s.scores||[]).filter(sc=>sc.managerId===viewerId&&sc.competition==="fpl"&&Number(sc.round)<round&&sc.isFinal&&sc.activeChip!=="freehit"&&Array.isArray(sc.picks)&&sc.picks.length===15).sort((a,b)=>b.round-a.round)[0];
+   if(prior)own.planningPicks=prior.picks.map(x=>({element:Number(x.element),position:Number(x.position),type:Number(x.type),multiplier:Number(x.multiplier),points:Number.isFinite(x.points)?x.points:null,isVice:x.isVice===true||x.is_vice_captain===true}));
+  }
   return {round,viewerId,asOf:new Date(clock()).toISOString(),syncAt:s.settings?.lastSyncAt||null,sourceTimes:{players:boot.at,fixtures:fixtures.at,live:live?.at||null,next:next?.at||null},
-   final:event?.finished===true&&event?.data_checked!==false,players,teams,fixtures:safeFixtures(fixtures.data),nextFixtures:Array.isArray(next?.data)&&next.data.every(f=>Number(f.event)===round+1)?safeFixtures(next.data):null,live:liveRows,squads:squads.map(({teamId,...m})=>m),h2h:pairs,eligibleCount:(s.managers||[]).filter(m=>(s.payments||[]).some(p=>p.managerId===m.id&&p.competition==="fpl"&&p.status==="confirmed")).length};
+   final:event?.finished===true&&event?.data_checked!==false,seasonName:String(s.settings?.seasonName||""),horizons,contests,predictions,actuals,viewerHistory,players,teams,fixtures:safeFixtures(fixtures.data),nextFixtures:Array.isArray(next?.data)&&next.data.every(f=>Number(f.event)===round+1)?safeFixtures(next.data):null,live:liveRows,squads:squads.map(({teamId,...m})=>m),h2h:pairs,eligibleCount:(s.managers||[]).filter(m=>(s.payments||[]).some(p=>p.managerId===m.id&&p.competition==="fpl"&&p.status==="confirmed")).length};
  };
 }
 module.exports={simulationSquads,makeSimulationProvider};
