@@ -225,7 +225,7 @@ function queueCompetitionNotice(job) {
     const emailDone=!emailEnabled||eligible(comp).every(m=>noticeAlreadySent("dleague-"+crypto.createHash("sha256").update([s.settings.seasonName,job.kind,job.key,String(m.email||"").trim().toLowerCase()].join("|")).digest("hex"),s));
     if(job.kind==="round"&&emailDone&&(!wa||entries.some(l=>!Number.isFinite(Date.parse(l.at))||Date.parse(l.at)<wa.from)||whatsappAlreadyHandled(s,"round:"+job.key,wa)))return;
     let label = job.label;
-    let h2hResults=new Map(),nextDeadline=null,weeklyExtras=null;
+    let h2hResults=new Map(),nextDeadline=null,weeklyExtras=null,recap=null;
     if (job.kind==="season") {
       if(comp==="fpl") {
         const official=await safeFetchJSON(FPL_BASE+"/bootstrap-static/");
@@ -249,6 +249,8 @@ function queueCompetitionNotice(job) {
         weeklyExtras=weeklyResultDetails(s,job.round);
         if(!weeklyExtras.ready){console.warn("[notifications] awaiting side-contest results for GW"+job.round);return;}
         nextDeadline=official.events.filter(e=>e.id>job.round&&Date.parse(e.deadline_time)>Date.now()).sort((a,b)=>a.id-b.id)[0]||null;
+        // Supplemental data failure cannot block a financial settlement or its core recap.
+        try{recap=await fetchRecapCompetition(s,job.round,official.events);}catch(e){console.warn("[notifications] supplemental recap unavailable");}
         const league=String(s.settings.leagueIds?.fplH2h||"");
         if(/^[1-9]\d*$/.test(league)){
           const map=new Map(eligible("fpl").filter(m=>m.fpl?.teamId).map(m=>[String(m.fpl.teamId),m]));
@@ -291,8 +293,11 @@ function queueCompetitionNotice(job) {
       if(comp==="fpl"){
         const top=[...job.points.entries()].sort((a,b)=>b[1]-a[1]);
         if(top.length){const limit=top[Math.min(2,top.length-1)][1];lines.push("📊 GAMEWEEK LEADERS: "+top.filter(x=>x[1]>=limit).map(([id,pts])=>name(id)+" — "+pts+" pts").join("; "));}
+        if(recap){lines.push(...recapPodium(recap.classic,false,null,recap.managers),...recapPodium(recap.h2h,true,null,recap.managers),...recap.cupLines(null));}
+        else lines.push("🏆 CLASSIC LEAGUE / ⚔️ H2H TABLES / 🏅 CUP: official updates unavailable.");
         lines.push("⚔️ H2H ARENA");
-        const pairs=new Set();for(const [id,h] of h2hResults){const pair=[name(id),h.name].sort().join("|");if(!pairs.has(pair)){pairs.add(pair);lines.push("H2H: "+name(id)+" "+h.own+"–"+h.other+" "+h.name);}}
+        const pairs=new Set(),highlights=[];for(const [id,h] of h2hResults){const pair=[name(id),h.name].sort().join("|");if(!pairs.has(pair)){pairs.add(pair);highlights.push({text:name(id)+" "+h.own+"–"+h.other+" "+h.name,margin:Math.abs(h.own-h.other)});}}
+        highlights.sort((a,b)=>b.margin-a.margin);lines.push(...highlights.slice(0,3).map(h=>h.text));if(highlights.length>3)lines.push("Full H2H results in Clubhouse.");
         lines.push(...weeklyExtras.linesFor(null));
         const paidTypes=new Set(["weekly_win","beef_win","beef_win_reversal","prediction_win","award_win"]);
         const paidTotal=s.ledger.filter(l=>l.competition==="fpl"&&Number(l.round)===job.round&&paidTypes.has(l.type)&&Number.isFinite(l.amount)).reduce((sum,l)=>sum+l.amount,0);
@@ -304,7 +309,7 @@ function queueCompetitionNotice(job) {
         }
         lines.push("New week. New battles. Bragging rights are priceless.");
       }
-      lines.push(clubhouseLink());queueWhatsAppNotice("round:"+job.key,label+(comp==="fpl"?" — THE FINAL WHISTLE":" — OFFICIAL RESULTS"),async()=>lines,entries[0].at);
+      lines.push(clubhouseLink());queueWhatsAppNotice("round:"+job.key,label+(comp==="fpl"?" — THE FINAL WHISTLE":" — OFFICIAL RESULTS"),async()=>comp==="fpl"?compactRecap(lines):lines,entries[0].at);
     }
     if(!emailEnabled||entries.some(l=>l.at&&Date.parse(l.at)<emailCutoff))return;
     const seenEmails = new Set();
@@ -331,6 +336,8 @@ function queueCompetitionNotice(job) {
         const h=h2hResults.get(m.id);
         if(h)lines.push("Official H2H: "+(h.own>h.other?"WIN":h.own<h.other?"LOSS":"DRAW")+" against "+h.name+" ("+h.own+"–"+h.other+").");
         else lines.push("No completed official H2H pairing recorded for you.");
+        if(recap){lines.push(...recapPodium(recap.classic,false,m.id,recap.managers),...recapPodium(recap.h2h,true,m.id,recap.managers),...recap.cupLines(m.id));}
+        else lines.push("Classic league, H2H standings and cup updates currently unavailable.");
         lines.push(...weeklyExtras.linesFor(m.id));
         if(scores.length)stats.push(["DLEAGUE AVG",(scores.reduce((sum,p)=>sum+p,0)/scores.length).toFixed(1)+" pts"]);
         const kinds=[["weekly_win","Weekly pot"],["beef_win","Beef winnings"],["prediction_win","Prediction winnings"],["award_win","Sponsored awards"]];
@@ -364,6 +371,98 @@ function queueNewLedgerNotice(s, before, job, allowedTypes) {
 }
 function notificationLedgerIds(s) { return new Set((s.ledger||[]).map(l=>l.id)); }
 function clubhouseLink(hash=""){return (process.env.RENDER_EXTERNAL_URL||"https://d-league-clubhouse.onrender.com").replace(/\/$/,"")+(hash||"");}
+// Notification-only official standings and private league cup adapter; no settlement or bracket mutations.
+const recapName=v=>String(v||"Manager").replace(/[\r\n*]/g," ").slice(0,65);
+function recapPodium(data,h2h,managerId,managerMap){
+  const rows=data?.standings?.results;
+  const title=h2h?"⚔️ H2H LEAGUE — TOP 3":"🏆 CLASSIC LEAGUE — TOP 3";
+  if(!Array.isArray(rows)||!rows.length)return [title,"Official standings unavailable; see Clubhouse."];
+  const valid=rows.filter(r=>Number.isFinite(r.rank)&&Number.isFinite(r.total));
+  if(valid.length!==rows.length)return [title,"Official standings unavailable; see Clubhouse."];
+  const sorted=valid.slice().sort((a,b)=>a.rank-b.rank);
+  const podium=sorted.slice(0,3).map(r=>r.rank+". "+recapName(managerMap.get(String(r.entry))?.displayName||r.entry_name||r.player_name)+" — "+r.total+" pts");
+  const own=managerId?sorted.find(r=>managerMap.get(String(r.entry))?.id===managerId):null;
+  return [title,...podium,...(own?["Your position: #"+own.rank+" — "+own.total+" pts."]:[])];
+}
+async function fetchRecapCompetition(s,round,events,fetchJSON=safeFetchJSON){
+  const ids=s.settings.leagueIds||{},valid=id=>/^[1-9]\d*$/.test(String(id||""));
+  const managers=new Map(s.managers.filter(m=>valid(m.fpl?.teamId)).map(m=>[String(m.fpl.teamId),m]));
+  const table=(id,type)=>valid(id)?fetchJSON(FPL_BASE+"/"+type+"/"+id+"/standings/",6000):Promise.resolve(null);
+  const [classic,h2h,status]=await Promise.all([table(ids.fplClassic,"leagues-classic"),table(ids.fplH2h,"leagues-h2h"),valid(ids.fplClassic)?fetchJSON(FPL_BASE+"/league/"+ids.fplClassic+"/cup-status/",6000):Promise.resolve(null)]);
+  const cupId=classic?.league?.cup_league;
+  const qualification=Number(status?.qualification_event);
+  const confirmedStart=Number.isInteger(qualification)&&qualification>0&&qualification<38?qualification+1:null;
+  const count=classic?.standings?.has_next===false&&Array.isArray(classic.standings.results)?classic.standings.results.length:null;
+  const estimated=count>=2&&count<=2**38?39-Math.ceil(Math.log2(count)):null;
+  const start=confirmedStart||estimated;
+  const title="🏅 DLEAGUE CUP";
+  const base=[title];
+  const empty=(note)=>({classic,h2h,managers,cupLines:()=>[...base,note]});
+  if(classic?.league?.has_cup===false)return empty("Cup not enabled in official league; start TBC.");
+  if(!valid(cupId)){
+    if(start&&round<start)return empty((confirmedStart?"Scheduled":"Projected")+" start: GW"+start+" ("+(start-round)+" GWs to go). Final: GW38.");
+    return empty("Official cup draw / start not confirmed. Final scheduled for GW38.");
+  }
+  // Use only the cup league ID from official Classic metadata, never the global cup or demo bracket.
+  async function matches(gw){
+    const rows=[];
+    for(let page=1;page<=20;page++){
+      const d=await fetchJSON(FPL_BASE+"/leagues-h2h-matches/league/"+cupId+"/?event="+gw+"&page="+page,6000);
+      if(!Array.isArray(d?.results)||typeof d.has_next!=="boolean")return null;
+      if(d.results.some(m=>Number(m.event)!==gw))return null;
+      rows.push(...d.results);
+      if(!d.has_next)return rows;
+    }
+    return null;
+  }
+  if(start&&round<start-1)return empty((confirmedStart?"Scheduled":"Projected")+" start: GW"+start+" ("+(start-round)+" GWs to go). Final: GW38.");
+  const [current,next]=await Promise.all([matches(round),round<38?matches(round+1):Promise.resolve([])]);
+  const key=v=>valid(v)?String(v):null;
+  const label=(m,side)=>recapName(managers.get(key(m["entry_"+side+"_entry"]))?.displayName||m["entry_"+side+"_name"]||"Opponent");
+  const isBye=(m,side)=>!key(m["entry_"+side+"_entry"])&&/^bye$/i.test(String(m["entry_"+side+"_name"]||"").trim());
+  const result=m=>{
+    const winner=key(m.winner),a=key(m.entry_1_entry),b=key(m.entry_2_entry);
+    if(!winner||winner!==a&&winner!==b)return null;
+    const side=winner===a?1:2,other=side===1?2:1;
+    if(!key(m["entry_"+other+"_entry"])&&!isBye(m,other))return null;
+    const scores=Number.isFinite(m.entry_1_points)&&Number.isFinite(m.entry_2_points)?m.entry_1_points+"–"+m.entry_2_points:null;
+    if(!scores&&!isBye(m,other))return null;
+    return {winner,loser:key(m["entry_"+other+"_entry"]),winnerName:label(m,side),loserName:label(m,other),score:scores,bye:isBye(m,other),m};
+  };
+  const complete=Array.isArray(current)&&current.length>0&&current.every(m=>result(m));
+  const resolved=complete?current.map(result):[];
+  const nextRows=Array.isArray(next)?next:[];
+  const findNext=id=>nextRows.find(m=>key(m.entry_1_entry)===id||key(m.entry_2_entry)===id);
+  const nextText=id=>{
+    const m=findNext(id);if(!m)return "Next draw not yet confirmed.";
+    const other=key(m.entry_1_entry)===id?2:1;
+    return isBye(m,other)?"GW"+(round+1)+": confirmed bye.":key(m["entry_"+other+"_entry"])?"GW"+(round+1)+" opponent: "+label(m,other)+".":"Next draw not yet confirmed.";
+  };
+  return {classic,h2h,managers,cupLines(managerId){
+    if(!complete){
+      const upcoming=managerId?[...managers].find(([,m])=>m.id===managerId)?.[0]:null;
+      if(start&&round<start)return [...base,(confirmedStart?"Scheduled":"Projected")+" start: GW"+start+". Final: GW38.",...(upcoming&&findNext(upcoming)?[nextText(upcoming)]:[])];
+      return [...base,"Official cup results / draw not yet confirmed.",...(upcoming&&findNext(upcoming)?[nextText(upcoming)]:[])];
+    }
+    if(round===38&&resolved.length===1){
+      const r=resolved[0];
+      return [...base,"🏆 CUP CHAMPION: "+r.winnerName+" | Runner-up: "+r.loserName+" | "+r.score];
+    }
+    if(!managerId)return [...base,"GW"+round+": "+resolved.length+" ties resolved; "+resolved.filter(r=>r.loser).length+" eliminated.",...resolved.slice(0,3).map(r=>r.winnerName+(r.bye?" — bye": " advances vs "+r.loserName+" ("+r.score+")")), ...(resolved.length>3?["More cup results in official FPL."]:[]),nextRows.length?"Next draw available in FPL.":"Next draw pending."];
+    const id=[...managers].find(([,m])=>m.id===managerId)?.[0];
+    const r=resolved.find(r=>r.winner===id||r.loser===id);
+    if(r?.winner===id)return [...base,r.bye?"You advanced via a confirmed bye.":"YOU ADVANCE! "+r.winnerName+" beat "+r.loserName+" ("+r.score+").",nextText(id)];
+    if(r?.loser===id)return [...base,"Cup journey ends this round. "+r.winnerName+" beat "+r.loserName+" ("+r.score+")."];
+    return [...base,"No confirmed cup result for your entry this GW.",...(findNext(id)?[nextText(id)]:[])];
+  }};
+}
+function compactRecap(lines,max=3500){
+  // Keep all headings and essential sections; shorten only oversized line groups, then link out.
+  const clean=lines.map(x=>String(x||"").replace(/[\r\n]+/g," "));
+  if(clean.join("\n\n").length<=max)return clean;
+  const per=Math.max(45,Math.floor((max-150)/Math.max(1,clean.length))-2);
+  return [...clean.map(x=>x.length>per?x.slice(0,per-1)+"…":x),"Full details: "+clubhouseLink()];
+}
 function weeklyResultDetails(s,round){
   const name=id=>s.managers.find(m=>m.id===id)?.displayName||"Manager";
   const beefs=(s.beefs||[]).filter(b=>Number(b.joinDeadline)===round);
