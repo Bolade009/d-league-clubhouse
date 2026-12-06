@@ -14,20 +14,24 @@ function table(rows,heads){
  const wrap=el("div","dl-sim-table-wrap"),t=el("table","dl-sim-table"),h=el("thead"),tr=el("tr");
  t.setAttribute("role","table");heads.forEach(x=>{const th=el("th","",x);th.scope="col";tr.append(th);});h.append(tr);t.append(h);
  const body=el("tbody");t.append(body);wrap.append(t);
- const pageSize=8;let page=0;const count=Math.max(1,Math.ceil(rows.length/pageSize));
+ const pageSize=8;let page=0,visibleRows=rows;
  const pager=el("div","dl-sim-pagination"),prev=el("button","","‹ Previous"),next=el("button","","Next ›"),status=el("span");
  prev.type=next.type="button";status.setAttribute("aria-live","polite");
+ const ranked=heads[0]==="#"&&heads.includes("Manager");
+ const search=el("input","");search.type="search";search.placeholder="Search manager or rank";search.setAttribute("aria-label","Search projected rankings");
  function draw(){
   body.replaceChildren();
-  for(const row of rows.slice(page*pageSize,(page+1)*pageSize)){
+  const count=Math.max(1,Math.ceil(visibleRows.length/pageSize));page=Math.min(page,count-1);
+  for(const row of visibleRows.slice(page*pageSize,(page+1)*pageSize)){
    const tr=el("tr");tr.setAttribute("role","row");
    row.forEach((x,i)=>{const td=el("td","",String(x??"—"));td.setAttribute("role","cell");td.dataset.label=heads[i]||"";if(i===(heads[0]==="#"?1:0))td.dataset.primary="true";tr.append(td);});
    body.append(tr);
   }
-  prev.disabled=page===0;next.disabled=page+1>=count;status.textContent=(page*pageSize+1)+"–"+Math.min(rows.length,(page+1)*pageSize)+" of "+rows.length;
+  prev.disabled=page===0;next.disabled=page+1>=count;status.textContent=visibleRows.length?(page*pageSize+1)+"–"+Math.min(visibleRows.length,(page+1)*pageSize)+" of "+visibleRows.length:"No matching managers";
  }
- prev.onclick=()=>{if(page>0){page--;draw();}};next.onclick=()=>{if(page+1<count){page++;draw();}};
- if(count>1){append(pager,prev,status,next);wrap.append(pager);}draw();
+ prev.onclick=()=>{if(page>0){page--;draw();}};next.onclick=()=>{if((page+1)*pageSize<visibleRows.length){page++;draw();}};
+ if(ranked){wrap.prepend(search);search.addEventListener("input",()=>{const q=search.value.trim().toLowerCase();visibleRows=rows.filter(row=>!q||String(row[1]).toLowerCase().includes(q)||String(row[0])===q);page=0;draw();});}
+ if(rows.length>pageSize||ranked){append(pager,prev,status,next);wrap.append(pager);}draw();
  return wrap;
 }
 function createDialog(){
@@ -104,14 +108,14 @@ window.openClubhouseSimulation=async function(initialMode="current",compareIniti
   append(swingBox,field("Live rank swing: choose player",swingPlayer),field("Extra raw FPL points (illustrative)",swingDelta));root.append(swingBox);
   const output=el("div","dl-sim-section"),extra=el("div","dl-sim-section");let generation=0;
   function readPlan(){if(mode.value!=="next"||!own)return null;if(Boolean(replace.value)!==Boolean(add.value)||Boolean(swapIn.value)!==Boolean(swapOut.value))throw Error("Complete both fields of any transfer or lineup swap.");return {replace:Number(replace.value),add:Number(add.value),swapIn:Number(swapIn.value),swapOut:Number(swapOut.value),captain:Number(captain.value),vice:Number(vice.value),chip:chip.value,hit:Number(hit.value)};}
-  const runButton=btn("Run 1,000 scenarios",()=>render());root.append(runButton,output);
-  const intelligenceButton=btn("Run advanced intelligence",()=>renderIntelligence());root.append(intelligenceButton,extra);
+  const runButton=btn("Run 1,000 scenarios",()=>render()),intelligenceButton=btn("Run advanced intelligence",()=>renderIntelligence());
+  const actions=el("div","dl-sim-grid");append(actions,runButton,intelligenceButton);root.append(actions,output,extra);
   function renderIntelligence(){
    const ticket=++generation;runner.cancel();runButton.disabled=false;extra.replaceChildren(el("p","text-xs text-[#aaa]","Calculating advanced insights…"));intelligenceButton.disabled=true;
    setTimeout(async()=>{try{
     if(!root.isConnected||ticket!==generation)return;
     const I=window.ClubhouseIntelligence;if(!I)throw Error("Refresh to load the intelligence engine.");
-    extra.replaceChildren();
+    extra.replaceChildren();extra.scrollIntoView({block:"start",behavior:"smooth"});
     if(mode.value==="next"){
       const a=await runner.run("analyze",data,{plan:readPlan(),maxPrice:price.value?Number(price.value):null,outId:Number(optOut.value)||null,hit:Math.max(0,Number(hit.value)||0)});if(!root.isConnected||ticket!==generation)return;
       if(!a)throw Error("A complete permanent squad and next fixture schedule are required.");
