@@ -55,26 +55,17 @@ $('file').addEventListener('change', async () => {
 });
 $('restore').addEventListener('click', async () => {
   if (!backup) return;
-  const email = $('email').value.trim();
-  const code = $('password').value;
   const secret = $('backup-secret').value.trim();
-  if (!email || !code || !secret) return message('Admin email, access code and private EXPORT_TOKEN are required.', true);
+  if (!secret) return message('Enter your private EXPORT_TOKEN.', true);
   const c = counts(backup);
   if (!confirm('Restore backup with ' + c.managers + ' managers, ' + c.payments +
       ' payments and ' + c.ledger + ' ledger records? Verify that this is the most recent valid copy.')) return;
   $('restore').disabled = true;
-  message('Validating admin login and restoring backup…');
+  message('Validating token and restoring backup…');
   try {
-    const loginResponse = await fetch('/api/auth/login', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, code })
-    });
-    const login = await loginResponse.json();
-    if (!loginResponse.ok || !login.token) throw new Error(login.error || 'Admin login failed');
     const response = await fetch('/api/admin/restore-from-export', {
       method: 'POST',
       headers: {
-        'Authorization': 'Bearer ' + login.token,
         'x-export-token': secret,
         'Content-Type': 'application/json'
       },
@@ -84,6 +75,7 @@ $('restore').addEventListener('click', async () => {
     if (!response.ok || !result.ok) throw new Error(result.error || 'Restore failed (HTTP ' + response.status + ')');
     message('Backup restored successfully! ' + (result.message || '') +
       '\nReload DLeague and sign in again. Please download a fresh backup after changes.');
+    $('backup-secret').value = '';
     $('file').value = '';
     backup = null;
     await loadStatus();
