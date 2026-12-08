@@ -2,6 +2,16 @@
 const $ = id => document.getElementById(id);
 const MAX_SIZE = 11 * 1024 * 1024;
 let backup = null;
+let restoring = false;
+async function requestJSON(url, options = {}, timeout = 45000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal, cache: 'no-store' });
+    const result = await response.json().catch(error => { if (controller.signal.aborted) throw error; return {}; });
+    return { response, result };
+  } finally { clearTimeout(timer); }
+}
 
 function counts(data) {
   return { managers: data.managers.length, payments: data.payments.length, ledger: data.ledger.length };
@@ -12,8 +22,8 @@ function message(text, error = false) {
 }
 async function loadStatus() {
   try {
-    const response = await fetch('/api/recovery/status', { cache: 'no-store' });
-    const info = await response.json();
+    const { response, result: info } = await requestJSON('/api/recovery/status', {}, 10000);
+    if (!response.ok) throw new Error('HTTP ' + response.status);
     const c = info.counts || {};
     $('service-status').textContent = info.recoveryRequired
       ? 'RECOVERY MODE: live operations are paused until you upload a verified backup. '
@@ -54,16 +64,19 @@ $('file').addEventListener('change', async () => {
   }
 });
 $('restore').addEventListener('click', async () => {
-  if (!backup) return;
+  if (!backup || restoring) return;
   const secret = $('backup-secret').value.trim();
   if (!secret) return message('Enter your private EXPORT_TOKEN.', true);
   const c = counts(backup);
   if (!confirm('Restore backup with ' + c.managers + ' managers, ' + c.payments +
       ' payments and ' + c.ledger + ' ledger records? Verify that this is the most recent valid copy.')) return;
+  restoring = true;
   $('restore').disabled = true;
-  message('Validating token and restoring backup…');
+  $('file').disabled = true;
+  $('backup-secret').disabled = true;
+  message('Uploading and verifying backup. Keep this tab open. A result or timeout will be shown within 45 seconds.');
   try {
-    const response = await fetch('/api/admin/restore-from-export', {
+    const { response, result } = await requestJSON('/api/admin/restore-from-export', {
       method: 'POST',
       headers: {
         'x-export-token': secret,
@@ -71,7 +84,6 @@ $('restore').addEventListener('click', async () => {
       },
       body: JSON.stringify({ data: backup })
     });
-    const result = await response.json().catch(() => ({}));
     if (!response.ok || !result.ok) throw new Error(result.error || 'Restore failed (HTTP ' + response.status + ')');
     message('Backup restored successfully! ' + (result.message || '') +
       '\nReload DLeague and sign in again. Please download a fresh backup after changes.');
@@ -80,8 +92,16 @@ $('restore').addEventListener('click', async () => {
     backup = null;
     await loadStatus();
   } catch (error) {
-    message('Restore NOT completed: ' + error.message, true);
+    if (error.name === 'AbortError' || error instanceof TypeError) {
+      message('No confirmation received. The server may still have saved the backup. Check the current counts above before retrying; do not replace your original backup.', true);
+    } else {
+      message('Restore not confirmed: ' + error.message, true);
+    }
+    await loadStatus();
   } finally {
+    restoring = false;
+    $('file').disabled = false;
+    $('backup-secret').disabled = false;
     $('restore').disabled = !backup;
   }
 });
