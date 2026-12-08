@@ -3294,7 +3294,7 @@ async function settleAutomaticPredictions(s,round){
 const GW14_REPAIR_KEY="gw14-commissioner-eligibility-2026-12-08";
 function gw14RepairPlan(s,p,rows,event,fixtures,answers){
   const deadline="2026-12-05T11:00:00.000Z",batch="2026-12-05T11:16:20.015Z",kickoff="2026-12-05T12:30:00.000Z";
-  if(p?.id!=="auto-fpl-gw-14"||p.round!==14||p.metric!=="midfielder-top"||p.answerType!=="player"||p.status!=="settled"||p.noWinner!==true||p.voided!==false||p.prize!==5000||p.deadlineAt!==deadline||p.settledAt!=="2026-12-07T12:16:42.265Z"||p.reconciliation||p.winners?.length!==0)return null;
+  if(!p?.id||p.round!==14||p.metric!=="midfielder-top"||p.answerType!=="player"||p.status!=="settled"||p.noWinner!==true||p.voided!==false||p.prize!==5000||p.deadlineAt!==deadline||p.settledAt!=="2026-12-07T12:16:42.265Z"||p.reconciliation||p.winners?.length!==0)return null;
   if(event?.id!==14||event.finished!==true||event.data_checked!==true||Date.parse(event.deadline_time)!==Date.parse(deadline))return null;
   if(!Array.isArray(fixtures)||!fixtures.length||fixtures.some(f=>f.event!==14||f.finished!==true||!Number.isFinite(Date.parse(f.kickoff_time)))||Math.min(...fixtures.map(f=>Date.parse(f.kickoff_time)))!==Date.parse(kickoff))return null;
   if(!Array.isArray(answers)||answers.length!==2||!answers.includes((p.choices||[]).find(c=>String(c.id)==="159")?.label)||!answers.includes((p.choices||[]).find(c=>String(c.id)==="426")?.label)||p.answer!==answers.join(" / "))return null;
@@ -3309,7 +3309,8 @@ function gw14RepairPlan(s,p,rows,event,fixtures,answers){
   return {affected,winner:winners[0],kickoff};
 }
 function gw14CorrectionDetails(s){
-  const p=(s.settings?.predictions||[]).find(p=>p.id==="auto-fpl-gw-14"&&p.reconciliation?.key===GW14_REPAIR_KEY);
+  const matches=(s.settings?.predictions||[]).filter(p=>p.round===14&&p.reconciliation?.key===GW14_REPAIR_KEY);
+  const p=matches.length===1?matches[0]:null;
   if(!p||p.status!=="settled"||p.noWinner!==false||p.winners?.length!==1)return null;
   const w=p.winners[0],credits=(s.ledger||[]).filter(l=>l.predictionId===p.id);
   if(credits.length!==1||credits[0].type!=="prediction_win"||credits[0].competition!=="fpl"||credits[0].round!==14||credits[0].managerId!==w.managerId||credits[0].amount!==5000||w.amount!==5000||credits[0].correctionKey!==GW14_REPAIR_KEY)return null;
@@ -3335,7 +3336,8 @@ function queueGW14Correction(){
 async function reconcileAuditedGW14Prediction(s,event){
   if(DEMO_MODE)return;
   if(gw14CorrectionDetails(s)){queueGW14Correction();return;}
-  const p=(s.settings.predictions||[]).find(p=>p.id==="auto-fpl-gw-14");
+  const matches=(s.settings.predictions||[]).filter(p=>p.round===14&&p.metric==="midfielder-top"&&p.status==="settled"&&p.settledAt==="2026-12-07T12:16:42.265Z");
+  const p=matches.length===1?matches[0]:null;
   if(!p||p.status!=="settled"||p.noWinner!==true||p.reconciliation)return;
   const rows=finalRoundScores(s,"fpl",14);if(!rows)return;
   const fixtures=await safeFetchJSON(FPL_BASE+"/fixtures/?event=14");
