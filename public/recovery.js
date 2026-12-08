@@ -1,8 +1,11 @@
 'use strict';
+(() => {
 const $ = id => document.getElementById(id);
 const MAX_SIZE = 11 * 1024 * 1024;
 let backup = null;
 let restoring = false;
+const dialog = $('backup-recovery-dialog');
+if (!$('restore') || !$('file')) return;
 async function requestJSON(url, options = {}, timeout = 45000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
@@ -67,10 +70,8 @@ $('restore').addEventListener('click', async () => {
   if (!backup || restoring) return;
   const secret = $('backup-secret').value.trim();
   if (!secret) return message('Enter your private EXPORT_TOKEN.', true);
-  const c = counts(backup);
-  if (!confirm('Restore backup with ' + c.managers + ' managers, ' + c.payments +
-      ' payments and ' + c.ledger + ' ledger records? Verify that this is the most recent valid copy.')) return;
   restoring = true;
+  if ($('recovery-close')) $('recovery-close').disabled = true;
   $('restore').disabled = true;
   $('file').disabled = true;
   $('backup-secret').disabled = true;
@@ -100,9 +101,28 @@ $('restore').addEventListener('click', async () => {
     await loadStatus();
   } finally {
     restoring = false;
+    if ($('recovery-close')) $('recovery-close').disabled = false;
     $('file').disabled = false;
     $('backup-secret').disabled = false;
     $('restore').disabled = !backup;
   }
 });
-loadStatus();
+if (dialog) {
+  window.openDLeagueRecovery = () => {
+    if (!dialog.open) dialog.showModal();
+    loadStatus();
+  };
+  $('recovery-close').addEventListener('click', () => {
+    if (!restoring) dialog.close();
+  });
+  dialog.addEventListener('cancel', event => { if (restoring) event.preventDefault(); });
+  dialog.addEventListener('close', () => {
+    backup = null;
+    $('backup-secret').value = '';
+    $('file').value = '';
+    $('restore').disabled = true;
+    $('preview').classList.add('hidden');
+    message('');
+  });
+} else loadStatus();
+})();
