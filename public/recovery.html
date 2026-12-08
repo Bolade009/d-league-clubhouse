@@ -32,15 +32,11 @@
     <h1>Restore the clubhouse safely</h1>
     <p>This page is for the league commissioner only. Upload the full private JSON export saved <strong>before</strong> the deploy or reset. Managers, payments, ledger, scores and settings will be restored together.</p>
     <div class="notice warn" id="service-status">Checking database recovery status…</div>
-    <h2>1. Authenticate as commissioner</h2>
-    <label for="email">Admin email</label>
-    <input id="email" type="email" autocomplete="username" value="bolade.oladejo@gmail.com">
-    <label for="password">Admin access code</label>
-    <input id="password" type="password" autocomplete="current-password" placeholder="Enter admin access code">
+    <h2>1. Enter your private export token</h2>
     <label for="backup-secret">Private EXPORT_TOKEN from Render Environment</label>
     <input id="backup-secret" type="password" autocomplete="off" placeholder="Enter EXPORT_TOKEN">
     <h2>2. Select the complete backup</h2>
-    <label for="file">Your downloaded d-league-export-*.json</label>
+    <label for="file">Your downloaded full DLeague backup (.json)</label>
     <input id="file" type="file" accept=".json,application/json">
     <div class="notice hidden" id="preview"></div>
     <p class="muted">The file is transmitted directly to your DLeague server over HTTPS. It is never sent to GitHub. Maximum upload: 11 MB. If the current server has newer records, the restore is refused rather than discarding them.</p>
@@ -48,6 +44,6 @@
     <div class="status" id="result" role="status" aria-live="polite"></div>
     <p class="muted"><a href="/">Return to DLeague</a>. On Render Free, local data can disappear on every spin-down or restart. Consider external permanent storage when ready.</p>
   </main>
-  <script src="/recovery.js" defer></script>
+  <script src="/recovery.js?v=token-only-1" defer></script>
 </body>
 </html>
