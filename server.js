@@ -194,10 +194,9 @@ function queueWhatsAppNotice(key,title,build,at=null){
     if(persisted?.settings?.whatsappReceipts?.[id]?.status!=="sending"){console.warn("[whatsapp] reservation not persisted");return;}
     let status="unknown",providerId=null;
     try{
-      const promo="⚡ *SIMULATION LAB (FPL)* — Know your odds, test your squad. "+clubhouseLink("/?sim=1");
-      const head=["*DLEAGUE CLUBHOUSE MESSENGER*","*"+String(title)+"*"];
-      const tail=[promo,"— DLeague Clubhouse"];
-      const max=key.startsWith("round:")?3500:12000;
+      const head=["*DLEAGUE | "+String(title)+"*"];
+      const tail=[];
+      const max=1200;
       const budget=max-head.join("\n\n").length-tail.join("\n\n").length-4;
       const body=lines.join("\n\n").length>budget?compactRecap(lines,budget):lines;
       const message=[...head,...body,...tail].join("\n\n");
@@ -299,27 +298,22 @@ function queueCompetitionNotice(job) {
       return name(id)+(club?" ("+club+")":"")+(pts!==undefined?" — "+pts+" pts":"")+(award?" — "+award:"")+" — "+notificationMoney(amount);
     }).join("; ");
     if(wa&&job.kind==="round"&&entries.every(l=>Date.parse(l.at)>=wa.from)){
-      const lines=comp==="fpl"?["Gentlemen, the final whistle has blown. Official points, real results, no excuses. 😏","🏆 WEEKLY POT — "+result]:["Weekly pot winners: "+result];
+      const lines=["🏆 Weekly pot: "+result];
       if(comp==="fpl"){
-        const top=[...job.points.entries()].sort((a,b)=>b[1]-a[1]);
-        if(top.length){const limit=top[Math.min(2,top.length-1)][1];lines.push("📊 GAMEWEEK LEADERS: "+top.filter(x=>x[1]>=limit).map(([id,pts])=>name(id)+" — "+pts+" pts").join("; "));}
-        if(recap){lines.push(...recapPodium(recap.classic,false,null,recap.managers),...recapPodium(recap.h2h,true,null,recap.managers),...recap.cupLines(null));}
-        else lines.push("🏆 CLASSIC LEAGUE / ⚔️ H2H TABLES / 🏅 CUP: official updates unavailable.");
-        lines.push("⚔️ H2H ARENA");
-        const pairs=new Set(),highlights=[];for(const [id,h] of h2hResults){const pair=[name(id),h.name].sort().join("|");if(!pairs.has(pair)){pairs.add(pair);highlights.push({text:name(id)+" "+h.own+"–"+h.other+" "+h.name,margin:Math.abs(h.own-h.other)});}}
-        highlights.sort((a,b)=>b.margin-a.margin);lines.push(...highlights.slice(0,3).map(h=>h.text));if(highlights.length>3)lines.push("Full H2H results in Clubhouse.");
-        lines.push(...weeklyExtras.linesFor(null));
-        const paidTypes=new Set(["weekly_win","beef_win","beef_win_reversal","prediction_win","award_win"]);
-        const paidTotal=s.ledger.filter(l=>l.competition==="fpl"&&Number(l.round)===job.round&&paidTypes.has(l.type)&&Number.isFinite(l.amount)).reduce((sum,l)=>sum+l.amount,0);
-        lines.push("💰 GW PAYDAY: "+notificationMoney(paidTotal)+" in net recorded prize credits.");
-        if(nextDeadline){
-          lines.push("🚨 NEXT UP — GW"+nextDeadline.id+": "+new Date(nextDeadline.deadline_time).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"}));
-          const next=(s.settings.predictions||[]).find(p=>Number(p.round)===nextDeadline.id&&p.status==="open"&&Date.parse(p.deadlineAt)>Date.now());
-          if(next)lines.push("🎯 "+next.title+" | Prize: "+notificationMoney(next.prize)+" | Get your picks in: "+clubhouseLink("/?prediction=1#prediction-week"));
+        if(recap){
+          lines.push("Classic top 3: "+recapPodium(recap.classic,false,null,recap.managers).slice(1).join("; "));
+          lines.push("H2H top 3: "+recapPodium(recap.h2h,true,null,recap.managers).slice(1).join("; "));
+          lines.push("Cup: "+recap.cupLines(null).slice(1,2).join(" "));
         }
-        lines.push("New week. New battles. Bragging rights are priceless.");
+        const side=shortWeeklyPrizeLines(s,job.round);
+        lines.push(...side);
+        if(nextDeadline){
+          lines.push("GW"+nextDeadline.id+" deadline: "+new Date(nextDeadline.deadline_time).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"}));
+          const next=(s.settings.predictions||[]).find(p=>Number(p.round)===nextDeadline.id&&p.status==="open"&&Date.parse(p.deadlineAt)>Date.now());
+          if(next)lines.push("Next prediction: "+notificationMoney(next.prize)+" prize. Enter in Clubhouse.");
+        }
       }
-      lines.push(clubhouseLink());queueWhatsAppNotice("round:"+job.key,label+(comp==="fpl"?" — THE FINAL WHISTLE":" — OFFICIAL RESULTS"),async()=>comp==="fpl"?compactRecap(lines):lines,entries[0].at);
+      lines.push(clubhouseLink());queueWhatsAppNotice("round:"+job.key,label+" — RESULTS",async()=>lines,entries[0].at);
     }
     if(!emailEnabled||entries.some(l=>l.at&&Date.parse(l.at)<emailCutoff))return;
     const seenEmails = new Set();
@@ -492,6 +486,21 @@ function compactRecap(lines,max=3500){
     kept.push({x,i:item.i});budget-=x.length+2;
   }
   return [...kept.sort((a,b)=>a.i-b.i).map(x=>x.x),footer];
+}
+function shortWeeklyPrizeLines(s,round){
+  const names=id=>s.managers.find(m=>m.id===id)?.displayName||"Manager";
+  const lines=[];
+  for(const p of (s.settings.predictions||[]).filter(p=>Number(p.round)===round&&p.status==="settled")){
+    const winners=(p.winners||[]).map(w=>names(w.managerId)+" "+notificationMoney(w.amount)).join("; ");
+    lines.push("🎯 Prediction: "+(winners||"No winner")+(p.answer?" ("+p.answer+")":""));
+  }
+  for(const [label,type] of [["Beefs","beef_win"],["Sponsored","award_win"]]){
+    const amounts=new Map();
+    for(const l of s.ledger||[])if(l.competition==="fpl"&&Number(l.round)===round&&(l.type===type||(type==="beef_win"&&l.type==="beef_win_reversal"))&&Number.isFinite(l.amount))amounts.set(l.managerId,(amounts.get(l.managerId)||0)+l.amount);
+    const winners=[...amounts].filter(([,amount])=>amount>0).map(([id,amount])=>names(id)+" "+notificationMoney(amount));
+    if(winners.length)lines.push(label+": "+winners.join("; "));
+  }
+  return lines;
 }
 function weeklyResultDetails(s,round){
   const name=id=>s.managers.find(m=>m.id===id)?.displayName||"Manager";
@@ -3090,6 +3099,7 @@ async function autoSettleIfNeeded(comp="all", events=null) {
           await settleWeeklyPot("fpl",round,{events:official});
           await settleSponsoredAwards(round);
           await settleAutomaticPredictions(s,round);
+          if(round===14)await reconcileAuditedGW14Prediction(s,event);
         }
         queueFplInformational(official);
         if(official.some(e=>e.id===38&&officialFplFinal(e))&&finalRoundScores(s,"fpl",38))await settleEndOfSeasonH2HAndRunners();
@@ -3261,7 +3271,10 @@ async function settleAutomaticPredictions(s,round){
     else if(pred.metric==="average")answer=avg<45?"Under 45":avg<60?"45–59":"60 or more";
     else if(pred.metric==="above-average"){const n=rows.filter(r=>r.points>avg).length;answer=n*2<rows.length?"Less than half":n*2===rows.length?"Exactly half":"More than half";}
     else continue;
-    const audience=[...new Set((pred.votes||[]).map(v=>v.managerId))];
+    // A historical commissioner entry missing approval metadata needs review, not a silent no-winner settlement.
+    if((pred.votes||[]).some(v=>v.enteredByAdmin===true&&!predictionVoteEligible(pred,v))){
+      console.warn("[PREDICTION] commissioner eligibility review required "+pred.id);continue;
+    }
     const eligible=new Set(rows.map(r=>r.managerId));
     const winners=[...new Set((pred.votes||[]).filter(v=>eligible.has(v.managerId)&&(answers?answers.includes(v.text):v.text===answer)&&predictionVoteEligible(pred,v)).map(v=>v.managerId))].sort();
     if((s.ledger||[]).some(l=>l.predictionId===pred.id)){console.warn("[PREDICTION] ledger already exists "+pred.id);continue;}
@@ -3276,6 +3289,71 @@ async function settleAutomaticPredictions(s,round){
     // Round-linked results are included in the single consolidated GW email.
     await queueAdminBackup("prediction-"+pred.id);
   }
+}
+// One-time, fail-closed reconciliation of the audited GW14 no-winner result.
+const GW14_REPAIR_KEY="gw14-commissioner-eligibility-2026-12-08";
+function gw14RepairPlan(s,p,rows,event,fixtures,answers){
+  const deadline="2026-12-05T11:00:00.000Z",batch="2026-12-05T11:16:20.015Z",kickoff="2026-12-05T12:30:00.000Z";
+  if(p?.id!=="auto-fpl-gw-14"||p.round!==14||p.metric!=="midfielder-top"||p.answerType!=="player"||p.status!=="settled"||p.noWinner!==true||p.voided!==false||p.prize!==5000||p.deadlineAt!==deadline||p.settledAt!=="2026-12-07T12:16:42.265Z"||p.reconciliation||p.winners?.length!==0)return null;
+  if(event?.id!==14||event.finished!==true||event.data_checked!==true||Date.parse(event.deadline_time)!==Date.parse(deadline))return null;
+  if(!Array.isArray(fixtures)||!fixtures.length||fixtures.some(f=>f.event!==14||f.finished!==true||!Number.isFinite(Date.parse(f.kickoff_time)))||Math.min(...fixtures.map(f=>Date.parse(f.kickoff_time)))!==Date.parse(kickoff))return null;
+  if(!Array.isArray(answers)||answers.length!==2||!answers.includes((p.choices||[]).find(c=>String(c.id)==="159")?.label)||!answers.includes((p.choices||[]).find(c=>String(c.id)==="426")?.label)||p.answer!==answers.join(" / "))return null;
+  if(!Array.isArray(rows)||!rows.length||!Array.isArray(p.votes)||p.votes.length!==7||new Set(p.votes.map(v=>v.managerId)).size!==7)return null;
+  const eligible=new Set(rows.map(r=>r.managerId)),choices=new Set((p.choices||[]).map(c=>c.label));
+  if(p.votes.some(v=>!eligible.has(v.managerId)||!choices.has(v.text)||v.enteredByAdmin!==true))return null;
+  if((s.ledger||[]).some(l=>l.predictionId===p.id||(l.type==="prediction_win"&&(Number(l.round)===14||String(l.note||"").includes(p.title)))))return null;
+  const affected=p.votes.filter(v=>v.at===batch&&v.adminLateApproved!==true&&!v.adminLateKickoffAt&&!v.adminLateReason);
+  if(affected.length!==4||p.votes.filter(v=>!affected.includes(v)).some(v=>v.at!=="2026-12-05T12:26:53.886Z"||!predictionVoteEligible(p,v)||Date.parse(v.adminLateKickoffAt)!==Date.parse(kickoff)))return null;
+  const winners=p.votes.filter(v=>answers.includes(v.text)&&(affected.includes(v)||predictionVoteEligible(p,v)));
+  if(winners.length!==1||!affected.includes(winners[0])||winners[0].text!==(p.choices||[]).find(c=>String(c.id)==="426")?.label)return null;
+  return {affected,winner:winners[0],kickoff};
+}
+function gw14CorrectionDetails(s){
+  const p=(s.settings?.predictions||[]).find(p=>p.id==="auto-fpl-gw-14"&&p.reconciliation?.key===GW14_REPAIR_KEY);
+  if(!p||p.status!=="settled"||p.noWinner!==false||p.winners?.length!==1)return null;
+  const w=p.winners[0],credits=(s.ledger||[]).filter(l=>l.predictionId===p.id);
+  if(credits.length!==1||credits[0].type!=="prediction_win"||credits[0].competition!=="fpl"||credits[0].round!==14||credits[0].managerId!==w.managerId||credits[0].amount!==5000||w.amount!==5000||credits[0].correctionKey!==GW14_REPAIR_KEY)return null;
+  return {winner:w.managerId,name:s.managers.find(m=>m.id===w.managerId)?.displayName||"Manager"};
+}
+function queueGW14Correction(){
+  const snap=notificationSnapshot();if(!snap||!gw14CorrectionDetails(snap))return;
+  queueInformationalNotice({key:GW14_REPAIR_KEY,build:async s=>{
+    const r=gw14CorrectionDetails(s);if(!r)return [];
+    return paidNoticeManagers(s,"fpl").map(m=>({email:m.email,title:"GW14 PREDICTION CORRECTION",label:"OFFICIAL CORRECTION",subject:"DLeague | GW14 prediction result corrected",lines:[
+      "Hello "+m.displayName+",",
+      "The original GW14 prediction announcement incorrectly reported no winner. Four commissioner-entered picks submitted before kickoff were excluded because approval metadata was missing.",
+      "Correct answers: Bruno Fernandes and Moises Caicedo (joint highest-scoring midfielders).",
+      "Winner: "+r.name+" (Bruno Fernandes). The ₦5,000 prize has been credited to the winner's Clubhouse wallet.",
+      "All seven original picks have been preserved and reviewed. No other GW14 results have changed.",
+      "Apologies for the error. — DLeague Commissioner"
+    ]}));
+  }},true);
+  queueWhatsAppNotice(GW14_REPAIR_KEY,"GW14 PREDICTION CORRECTION",async s=>{
+    const r=gw14CorrectionDetails(s);return r?["Correct answers: Bruno Fernandes / Moises Caicedo.","Winner: "+r.name+" — ₦5,000 credited.","Pre-kickoff commissioner picks reinstated. Apologies for the error.",clubhouseLink()]:[];
+  });
+}
+async function reconcileAuditedGW14Prediction(s,event){
+  if(DEMO_MODE)return;
+  if(gw14CorrectionDetails(s)){queueGW14Correction();return;}
+  const p=(s.settings.predictions||[]).find(p=>p.id==="auto-fpl-gw-14");
+  if(!p||p.status!=="settled"||p.noWinner!==true||p.reconciliation)return;
+  const rows=finalRoundScores(s,"fpl",14);if(!rows)return;
+  const fixtures=await safeFetchJSON(FPL_BASE+"/fixtures/?event=14");
+  const answers=await resolveOpenPrediction(p,rows,event,s);
+  const plan=gw14RepairPlan(s,p,rows,event,fixtures,answers);
+  if(!plan){console.warn("[PREDICTION] GW14 audit reconciliation preconditions not met");return;}
+  const at=nowISO(),id=plan.winner.managerId;
+  for(const v of plan.affected)Object.assign(v,{adminLateApproved:true,adminLateKickoffAt:plan.kickoff,adminLateReason:"Commissioner-authorized historical correction; original pre-kickoff timestamp verified",reconciliationKey:GW14_REPAIR_KEY});
+  p.reconciliation={key:GW14_REPAIR_KEY,at,previousNoWinner:true,affectedCount:plan.affected.length};
+  p.noWinner=false;
+  p.winners=[{managerId:id,displayName:s.managers.find(m=>m.id===id)?.displayName||id,amount:5000}];
+  s.ledger.push({id:generateId("ldg"),type:"prediction_win",managerId:id,competition:"fpl",round:14,predictionId:p.id,correctionKey:GW14_REPAIR_KEY,amount:5000,note:"Prediction correction: "+p.title,at});
+  await persistStore();
+  const persisted=notificationSnapshot();
+  if(!persisted||!gw14CorrectionDetails(persisted)){console.warn("[PREDICTION] GW14 correction persistence not verified; no notice sent");return;}
+  await logEvent("prediction_reconciled",{id:p.id,round:14,key:GW14_REPAIR_KEY,affectedCount:plan.affected.length,winners:[id],amount:5000});
+  await queueAdminBackup("prediction-correction-"+p.id);
+  queueGW14Correction();
 }
 async function autoAwardPresets(comp, round) {
   const s = await loadStore();
@@ -5920,7 +5998,7 @@ app.post("/api/predictions/:id/vote", async (req, res) => {
   const s = await loadStore();
   const pred = getPredictionsList(s).find(p => p.id === req.params.id);
   if (!pred) return res.status(404).json({ error: "Prediction not found" });
-  if(pred.round&&entryDeadlinePassed(pred.round,pred.deadlineAt))return res.status(400).json({error:"Official FPL deadline has passed."});
+  if(pred.round&&(pred.metric?predictionDeadlinePassed(pred):entryDeadlinePassed(pred.round,pred.deadlineAt)))return res.status(400).json({error:"Official FPL deadline has passed."});
   if(pred.metric&&!isFullyPaidFor(mgr,"fpl"))return res.status(403).json({error:"Paid FPL membership required."});
   if (pred.status !== "open") return res.status(400).json({ error: "Predictions are locked. No more entries." });
   if(pred.answerType){const canonical=canonicalPredictionAnswer(pred,text);if(canonical===null)return res.status(400).json({error:"Enter a valid exact answer from the eligible pool."});text=canonical;}
@@ -5944,6 +6022,11 @@ app.post("/api/predictions/:id/vote", async (req, res) => {
 
 // Commissioner entry exception. Public deadlines are unchanged. Never overwrite a
 // submitted pick, backdate an entry, or admit a new late pick after first kickoff.
+function predictionDeadlinePassed(pred){
+  // Never accept an unapproved vote after either the frozen or live deadline.
+  const saved=Date.parse(pred.deadlineAt),live=Date.parse(fplEvents.find(e=>Number(e.id)===Number(pred.round))?.deadline_time||"");
+  return !Number.isFinite(saved)||Date.now()>=Math.min(saved,Number.isFinite(live)?live:Infinity);
+}
 function predictionVoteEligible(pred,v){
   const at=Date.parse(v.at),deadline=Date.parse(pred.deadlineAt);
   if(!Number.isFinite(at)||!Number.isFinite(deadline))return false;
@@ -5958,7 +6041,7 @@ async function recordCommissionerPredictions(req,res,single=false){
   if(!["open","locked"].includes(pred.status))return res.status(400).json({error:"Prediction is settled or superseded"});
   const inputs=single?[req.body||{}]:req.body?.votes;
   if(!Array.isArray(inputs)||!inputs.length||inputs.length>100)return res.status(400).json({error:"Enter 1–100 manager picks"});
-  const late=!!pred.round&&entryDeadlinePassed(pred.round,pred.deadlineAt);
+  const late=!!pred.round&&(pred.metric?predictionDeadlinePassed(pred):entryDeadlinePassed(pred.round,pred.deadlineAt));
   let kickoffAt=null,reason="";
   if(late){
     reason=String(req.body?.lateReason||"").trim().slice(0,500);
@@ -5971,7 +6054,7 @@ async function recordCommissionerPredictions(req,res,single=false){
   if(!["open","locked"].includes(pred.status))return res.status(409).json({error:"Prediction changed; refresh"});
   const at=nowISO();
   if(late&&Date.parse(at)>=Date.parse(kickoffAt))return res.status(409).json({error:"First kickoff has passed"});
-  if(!late&&pred.round&&entryDeadlinePassed(pred.round,pred.deadlineAt))return res.status(409).json({error:"Deadline passed; refresh and explicitly approve late entries"});
+  if(!late&&pred.round&&(pred.metric?predictionDeadlinePassed(pred):entryDeadlinePassed(pred.round,pred.deadlineAt)))return res.status(409).json({error:"Deadline passed; refresh and explicitly approve late entries"});
   pred.votes=pred.votes||[];
   const results=[],added=[];
   for(const v of inputs){
