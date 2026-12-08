@@ -1612,22 +1612,7 @@ async function reconcileAndPersist() {
 // Render Free restarts with an empty datastore and ordinary APIs are paused.
 function openBackupFileRecovery() { window.open('/recovery.html', '_blank', 'noopener'); }
 
-async function restoreFromExportPrompt() {
-  const jsonStr = prompt('Paste the FULL content of your previous export JSON here (the one you downloaded before the bad deploy). It must be valid JSON starting with { "managers": [...');
-  if (!jsonStr) return;
-  try {
-    const data = JSON.parse(jsonStr);
-    if (!data || !Array.isArray(data.managers)) throw new Error('Invalid export - must have managers array');
-    const res = await fetchJSON('/api/admin/restore-from-export', {
-      method: 'POST',
-      body: JSON.stringify({ data })
-    });
-    alert(res.message || 'Restored from export.');
-    loadAdminOverview();
-  } catch (e) {
-    alert('Restore failed: ' + (e.message || e) + '\nMake sure you pasted the entire valid JSON from your previous good export.');
-  }
-}
+function restoreFromExportPrompt() { openBackupFileRecovery(); }
 
 async function restoreFromBestBackup() {
   if (!confirm('Restore the richest backup snapshot currently on disk (managers + ledger + beefs + awards + everything)? This is safe and fast - no JSON paste needed.')) return;
