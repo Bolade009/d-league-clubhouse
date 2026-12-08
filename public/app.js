@@ -1350,14 +1350,14 @@ async function loadAdminOverview() {
           <div class="mt-1">Sample emails: ${emails || '(none)'}</div>
           <div class="mt-1 text-[#888]">Last: ${pstatus.sidecarLastPersisted || 'unknown'}</div>
           <button onclick="reconcileAndPersist()" class="mt-2 px-3 py-1 bg-[#ffcc00] text-black rounded text-xs font-bold">FORCE RECONCILE (rarely needed)</button>
-          <button onclick="window.open('/recovery.html','_blank','noopener')" class="mt-2 ml-2 px-3 py-1 bg-blue-600 text-white rounded text-xs font-bold">UPLOAD FULL BACKUP JSON (FILE)</button>
+          <button onclick="openBackupFileRecovery()" class="mt-2 ml-2 px-3 py-1 bg-blue-600 text-white rounded text-xs font-bold">UPLOAD FULL BACKUP JSON (FILE)</button>
           <button onclick="restoreFromBestBackup()" class="mt-2 ml-2 px-3 py-1 bg-emerald-600 text-white rounded text-xs font-bold">RESTORE FROM BEST BACKUP ON DISK (no paste)</button>
 
           <div class="mt-3 pt-2 border-t border-[#333]">
             <div class="font-bold text-[#ffcc00] mb-1">RENDER FREE — OFFLINE BACKUPS REQUIRED</div>
             <div class="text-[11px]">Render Free does not preserve local SQLite or JSON after redeploy, restart, or idle spin-down. A scheduled ping cannot guarantee persistence or protect money records.</div>
             <div class="mt-1">Download the FULL EXPORT before deploying and after every important payment/settlement. Store it securely outside Render and GitHub.</div>
-            <div class="mt-1">If the app reports recovery mode, use <a class="underline text-[#00ff85]" href="/recovery.html">UPLOAD FULL BACKUP JSON</a> to restore the complete league. Payments are paused while recovery is required.</div>
+            <div class="mt-1">If the app reports recovery mode, use <a class="underline text-[#00ff85]" href="/recovery.html" onclick="openBackupFileRecovery(event); return false;">UPLOAD FULL BACKUP JSON</a> to restore the complete league. Payments are paused while recovery is required.</div>
             <div class="text-[10px] mt-2 text-[#ffcc00]">Manual backups are temporary only. Use an external persistent database for reliable live operations.</div>
           </div>
         `;
@@ -1610,7 +1610,11 @@ async function reconcileAndPersist() {
 
 // File picker is on a dedicated recovery page so it remains accessible even if
 // Render Free restarts with an empty datastore and ordinary APIs are paused.
-function openBackupFileRecovery() { window.open('/recovery.html', '_blank', 'noopener'); }
+function openBackupFileRecovery(event) {
+  if (event) event.preventDefault();
+  if (typeof window.openDLeagueRecovery === 'function') window.openDLeagueRecovery();
+  else window.location.assign('/recovery.html');
+}
 
 function restoreFromExportPrompt() { openBackupFileRecovery(); }
 
@@ -5841,7 +5845,7 @@ window.addEventListener('load', async () => {
     notice.setAttribute('role', 'alert');
     notice.style.cssText = 'position:fixed;z-index:99999;top:0;left:0;right:0;background:#32220d;border-bottom:2px solid #ffc15e;color:#fff;padding:12px 18px;font:600 14px/1.5 system-ui;text-align:center;';
     notice.innerHTML = 'DLeague is temporarily in BACKUP RECOVERY MODE. Live payments and changes are paused. ' +
-      '<a href="/recovery.html" style="color:#00ff85;text-decoration:underline;font-weight:900">COMMISSIONER: UPLOAD SAVED BACKUP</a>';
+      '<a href="/recovery.html" onclick="openBackupFileRecovery(event); return false;" style="color:#00ff85;text-decoration:underline;font-weight:900">COMMISSIONER: UPLOAD SAVED BACKUP</a>';
     document.body.prepend(notice);
     document.body.style.paddingTop = '68px';
   } catch {}
