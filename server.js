@@ -710,21 +710,45 @@ app.use(helmet({
   crossOriginEmbedderPolicy: false
 }));
 app.use(cors({ origin: false }));
-// Only the authorized backup restore endpoint accepts larger JSON than ordinary API calls.
-// Verify both the private export token AND admin identity before parsing a large body.
+// Recovery must work even when all manager accounts and sessions have been lost.
+// The private EXPORT_TOKEN is the sole credential for this specific endpoint.
+const restoreTokenDigest = EXPORT_TOKEN ? crypto.createHash('sha256').update(EXPORT_TOKEN).digest() : null;
+function validRestoreToken(req) {
+  const supplied = req.headers['x-export-token'];
+  return !!(restoreTokenDigest && typeof supplied === 'string' && supplied.length > 0 &&
+    crypto.timingSafeEqual(restoreTokenDigest, crypto.createHash('sha256').update(supplied).digest()));
+}
+// Bound failed guesses without changing authentication for other admin routes.
+const restoreFailures = new Map();
 app.use('/api/admin/restore-from-export', (req, res, next) => {
   if (req.method !== 'POST') return next();
-  if (!EXPORT_TOKEN || req.headers['x-export-token'] !== EXPORT_TOKEN) {
-    return res.status(403).json({ error: 'A valid private EXPORT_TOKEN header is required to restore a backup' });
+  res.set('Cache-Control', 'no-store');
+  if (!validRestoreToken(req)) {
+    const now = Date.now();
+    for (const [key, entry] of restoreFailures) if (entry.until <= now) restoreFailures.delete(key);
+    const key = req.ip || 'unknown';
+    const entry = restoreFailures.get(key) || { count: 0, until: now + 60000 };
+    if (entry.count >= 10) {
+      res.set('Retry-After', String(Math.max(1, Math.ceil((entry.until - now) / 1000))));
+      return res.status(429).json({ error: 'Too many invalid restore attempts. Try again in one minute.' });
+    }
+    if (restoreFailures.size < 1000 || restoreFailures.has(key)) {
+      entry.count++;
+      restoreFailures.set(key, entry);
+    }
+    return res.status(403).json({ error: 'A valid private EXPORT_TOKEN is required to restore a backup' });
   }
-  if (!isAdminRequest(req)) return res.status(403).json({ error: 'Admin login required' });
   return express.json({ limit: '12mb' })(req, res, next);
 });
 app.use(express.json({ limit: REQUEST_BODY_LIMIT,verify:(req,res,buf)=>{if(req.originalUrl.startsWith("/api/paystack/webhook"))req.rawBody=Buffer.from(buf);} }));
 app.use(express.urlencoded({ extended: false, limit: REQUEST_BODY_LIMIT }));
 
 // Serve frontend
-app.use(express.static(path.join(BASE_DIR, "public"), { maxAge: IS_PRODUCTION ? "1h" : 0 }));
+app.use(['/recovery.html', '/recovery.js'], (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+app.use(express.static(path.join(BASE_DIR, "public"), { maxAge: IS_PRODUCTION ? "1h" : 0, setHeaders: (res, file) => { if (["recovery.html", "recovery.js"].includes(path.basename(file))) res.setHeader("Cache-Control", "no-store"); } }));
 
 // Ensure data dir
 if (!fsSync.existsSync(DATA_DIR)) {
@@ -5038,26 +5062,8 @@ app.post("/api/admin/restore-from-best-backup", async (req, res) => {
 // POST body: { "data": <paste the full exported JSON here> }
 // Auth same as other admin.
 app.post("/api/admin/restore-from-export", async (req, res) => {
-  if (!DEMO_MODE) {
-    const adminTok = req.headers['x-admin-token'] || req.headers['x-sync-token'] || req.query.token;
-    let allowed = !!(SYNC_TOKEN && adminTok === SYNC_TOKEN);
-    if (!allowed) {
-      const bearer = req.headers.authorization?.replace("Bearer ", "") || req.query.token;
-      if (bearer) {
-        const decoded = verifyToken(bearer);
-        if (decoded && decoded.managerId) {
-          const mgr = getManagerById(decoded.managerId);
-          if (mgr && mgr.email && mgr.email.toLowerCase() === ADMIN_EMAIL.toLowerCase()) {
-            allowed = true;
-          }
-        }
-      }
-    }
-    if (!allowed) return res.status(401).json({ error: "Unauthorized" });
-  }
-
-  // The upload route requires a second private token, even if an admin has logged in.
-  if (!EXPORT_TOKEN || req.headers['x-export-token'] !== EXPORT_TOKEN) {
+  // Defense in depth: do not rely on a manager session or accept a URL token.
+  if (!validRestoreToken(req)) {
     return res.status(403).json({ error: 'Valid private EXPORT_TOKEN required for restore' });
   }
   const { data } = req.body || {};
