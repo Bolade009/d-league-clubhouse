@@ -34,3 +34,14 @@ test('recovery browser has a bounded timeout and refreshes status after uncertai
   assert.match(client,/No confirmation received/);assert.match(client,/await loadStatus\(\)/);
   assert.doesNotMatch(client,/\/api\/auth\/login/);
 });
+
+ test('all JSON restore actions use the in-app dialog',()=>{
+ const app=fs.readFileSync(path.join(__dirname,'../public/app.js'),'utf8');
+ const page=fs.readFileSync(path.join(__dirname,'../public/index.html'),'utf8');
+ assert.match(page,/<dialog id="backup-recovery-dialog"/);
+ assert.match(app,/window\.openDLeagueRecovery\(\)/);
+ assert.match(app,/onclick="openBackupFileRecovery\(\)"/);
+ assert.match(app,/function restoreFromExportPrompt\(\) \{ openBackupFileRecovery\(\); \}/);
+ assert.doesNotMatch(app,/window\.open\('\/recovery\.html'/);
+ assert.match(page,/onclick="openBackupFileRecovery\(event\); return false;"/);
+ });
