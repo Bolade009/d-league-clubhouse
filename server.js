@@ -738,7 +738,17 @@ app.use('/api/admin/restore-from-export', (req, res, next) => {
     }
     return res.status(403).json({ error: 'A valid private EXPORT_TOKEN is required to restore a backup' });
   }
-  return express.json({ limit: '12mb' })(req, res, next);
+  console.info('[restore] Authorized upload received; parsing backup');
+  return express.json({ limit: '12mb' })(req, res, err => {
+    if (err) {
+      console.warn('[restore] Backup upload rejected:', err.type || 'parse_error');
+      return res.status(err.status === 413 ? 413 : 400).json({
+        error: err.status === 413 ? 'Backup exceeds the 12 MB request limit' : 'Backup upload could not be read as complete JSON'
+      });
+    }
+    console.info('[restore] Backup body parsed');
+    next();
+  });
 });
 app.use(express.json({ limit: REQUEST_BODY_LIMIT,verify:(req,res,buf)=>{if(req.originalUrl.startsWith("/api/paystack/webhook"))req.rawBody=Buffer.from(buf);} }));
 app.use(express.urlencoded({ extended: false, limit: REQUEST_BODY_LIMIT }));
@@ -5066,12 +5076,15 @@ app.post("/api/admin/restore-from-export", async (req, res) => {
   if (!validRestoreToken(req)) {
     return res.status(403).json({ error: 'Valid private EXPORT_TOKEN required for restore' });
   }
+  try {
   const { data } = req.body || {};
   const existing = getStore();
   let incomingCounts;
   try {
     incomingCounts = validateSnapshot(data, existing);
+    console.info("[restore] Validated backup counts", incomingCounts);
   } catch (err) {
+    console.warn("[restore] Backup validation rejected");
     return res.status(400).json({ error: String(err.message || err) });
   }
 
@@ -5172,20 +5185,44 @@ app.post("/api/admin/restore-from-export", async (req, res) => {
   // Re-force the beefs atomic right after restore in case reconstruction added anything
   writeAtomicCollection('beefs', storeCache.beefs || []);
   writeAtomicCollection('settings', storeCache.settings || {});
+  // Canonical administrator has already been sanitized above. Record the recovery
+  // in the same persistence pass instead of invoking two more full-store writes.
+  const after = (storeCache.managers || []).length;
+  if (!Array.isArray(storeCache.events)) storeCache.events = [];
+  storeCache.events.unshift({ id: generateId("evt"), type: "restored_from_export",
+    payload: { before, after, managers: after }, at: nowISO() });
+  if (storeCache.events.length > 200) storeCache.events.length = 200;
+  console.info("[restore] Persisting recovered backup");
   await persistStore();
-
-  // Force admin heal after restore from export — this is critical to prevent the admin record from being left as a different manager's data (e.g. "Obed" with team) just because the imported JSON was bad.
-  await ensureAdminManager();
-
-  const after = (getStore().managers || []).length;
-
-  await logEvent("restored_from_export", { before, after, managers: after });
-  res.json({
+  // persistStore handles its own errors, so verify actual disk and SQLite records
+  // before ever reporting a successful restore to the commissioner.
+  const persisted = {};
+  for (const key of ["managers", "payments", "ledger"]) {
+    const row = db.prepare("SELECT value FROM store WHERE key = ?").get(key);
+    persisted[key] = row ? JSON.parse(row.value) : null;
+  }
+  const sidecar = readSidecarData();
+  const expected = snapshotCounts(storeCache);
+  for (const key of ["managers", "payments", "ledger"]) {
+    if (!Array.isArray(persisted[key]) || !sidecar || !Array.isArray(sidecar[key]) ||
+        JSON.stringify(persisted[key]) !== JSON.stringify(storeCache[key]) ||
+        JSON.stringify(sidecar[key]) !== JSON.stringify(storeCache[key]) ||
+        expected[key] < incomingCounts[key]) {
+      throw new Error("Restore read-back verification failed for " + key);
+    }
+  }
+  console.info("[restore] Verified SQLite and sidecar counts", expected);
+  return res.json({
     ok: true,
     before,
-    after,
-    message: `Restored from your export JSON. Managers: ${before} -> ${after}. Full data (managers + ledger + beefs + sponsorships/awards + scores + challenges + events + settings) written to atomics/sidecar/DB. Use the new state immediately; future boots will prefer it.`
+    after: expected.managers,
+    counts: expected,
+    message: `Restored and verified: ${expected.managers} managers, ${expected.payments} payments and ${expected.ledger} ledger entries.`
   });
+  } catch (err) {
+    console.error("[restore] Restore could not be confirmed:", err.message);
+    if (!res.headersSent) return res.status(500).json({ error: "Restore could not be verified. Check recovery status before retrying; the original backup is still required." });
+  }
 });
 
 // === ADMIN SUPERPOWERS FOR SMOOTH SEASON RUN ===
