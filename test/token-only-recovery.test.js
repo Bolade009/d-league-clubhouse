@@ -46,5 +46,5 @@ test('restore handler independently validates token and snapshot; client has no 
   assert.doesNotMatch(page,/id="email"|id="password"/);
   assert.doesNotMatch(client,/\/api\/auth\/login|Authorization/);
   assert.match(client,/'x-export-token': secret/);
-  assert.match(client,/confirm\(/);
+  assert.match(client,/showModal\(/);
 });
