@@ -30,7 +30,7 @@ test("notifications contain one compact simulator CTA, private backup messages r
  const a=src.indexOf("function simulationPromoText"),b=src.indexOf("async function sendEmail",a);
  const fn=new Function("clubhouseLink",src.slice(a,b)+"\nreturn simulationNoticeText;")(x=>"https://example.test"+x);
  const msg=fn(["Results"]);assert.equal(msg.split("SIMULATION LAB").length,2);assert.ok(msg.includes("/?sim=1"));
- assert.ok(src.includes("text:simulationNoticeText(lines)")&&src.includes("text:simulationNoticeText(item.lines)")&&src.includes('const max=key.startsWith("round:")?3500:12000'));
+ assert.ok(src.includes("text:simulationNoticeText(lines)")&&src.includes("text:simulationNoticeText(item.lines)")&&src.includes('const max=1200'));
  const admin=src.slice(src.indexOf("async function queueAdminEvent"),src.indexOf("function queueInformationalNotice"));assert.ok(!admin.includes("simulationPromoText")&&!admin.includes("simulationNoticeText"));
  for(const f of ["simulation-engine.js","simulation-intelligence.js","simulation-lab.js","app.js"])new Function(fs.readFileSync(path.join(__dirname,"..","public",f),"utf8"));
 });
