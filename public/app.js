@@ -286,7 +286,7 @@ function showDashboard() {
   if (prevWallet) prevWallet.remove();
 
   const hasBank = !!(currentManager.payoutDetails && currentManager.payoutDetails.length > 10);
-  let bankStatus = hasBank ? `<span class="text-[#00ff85] text-xs ml-1">✓ Bank on file — auto Paystack payouts enabled</span>` : `<span class="text-amber-400 text-xs ml-1">⚠ No bank set. Click to add for auto payouts</span>`;
+  let bankStatus = hasBank ? `<span class="text-[#00ff85] text-xs ml-1">✓ Bank on file — withdrawals require admin approval</span>` : `<span class="text-amber-400 text-xs ml-1">⚠ No bank set. Add bank details to request withdrawals</span>`;
 
   const walletEl = document.createElement('div');
   walletEl.className = 'wallet-row mt-2 text-sm flex flex-wrap items-center gap-x-3 gap-y-1';
@@ -1456,6 +1456,34 @@ async function loadAdminOverview() {
     `;
     panel.appendChild(powerWrap);
 
+
+    // Pending commissioner decisions are distinct from failed or provider-pending transfers.
+    const approvalWrap=document.createElement('div');
+    approvalWrap.className='mt-4 p-4 bg-[#161616] border-2 border-amber-500 rounded-2xl';
+    const approvalItems=Array.isArray(data.pendingWithdrawalApprovals)?data.pendingWithdrawalApprovals:[];
+    const escApproval=v=>String(v??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    let approvalHtml='<div class="font-semibold mb-2 text-amber-400">WITHDRAWALS AWAITING COMMISSIONER APPROVAL ('+approvalItems.length+')</div>';
+    if(!approvalItems.length)approvalHtml+='<div class="text-[#999] text-xs">No manager withdrawals awaiting approval.</div>';
+    approvalItems.forEach(p=>{
+      const gross=Number(p.gross||0),bankAmount=Number(p.bankAmount||0),fee=Number(p.fee||0),paid=p.paid===true;
+      approvalHtml+='<div class="mb-3 p-3 bg-black/40 rounded-lg text-xs">'+
+        '<div class="font-bold text-white">'+escApproval(p.displayName)+(paid?' — PAID':' — UNPAID: REJECT')+'</div>'+
+        '<div>Wallet reserved: ₦'+gross.toLocaleString('en-NG')+' | Bank payout: ₦'+bankAmount.toLocaleString('en-NG')+
+        ' | Fee: ₦'+fee.toLocaleString('en-NG')+'</div>'+
+        '<div class="text-[#888]">'+escApproval(p.at||'')+'</div>'+
+        '<button data-approve-withdrawal="'+escApproval(p.id)+'" '+(paid?'':'disabled ')+
+        'class="mt-2 mr-2 px-3 py-1 rounded bg-[#00ff85] text-black font-bold disabled:opacity-30">APPROVE &amp; SEND TO PAYSTACK</button>'+
+        '<button data-reject-withdrawal="'+escApproval(p.id)+
+        '" class="mt-2 px-3 py-1 rounded bg-red-600 text-white font-bold">REJECT &amp; RESTORE BALANCE</button>'+
+        '</div>';
+    });
+    approvalWrap.innerHTML=approvalHtml;
+    approvalWrap.querySelectorAll('[data-approve-withdrawal]').forEach(el=>
+      el.addEventListener('click',()=>approveWithdrawalRequest(el.dataset.approveWithdrawal)));
+    approvalWrap.querySelectorAll('[data-reject-withdrawal]').forEach(el=>
+      el.addEventListener('click',()=>rejectWithdrawalRequest(el.dataset.rejectWithdrawal)));
+    panel.appendChild(approvalWrap);
+
     // RECENT PAYOUT ACTIVITY — shows auto successes + any manual so admin sees full history/updates + ledger state
     const payoutWrap = document.createElement('div');
     payoutWrap.className = 'mt-4 p-4 bg-[#161616] border border-[#00ff85] rounded-2xl';
@@ -1468,7 +1496,7 @@ async function loadAdminOverview() {
         const isAuto = t.includes('completed');
         const isConfirmed = t.includes('confirmed');
         const isPending = t.includes('requested');
-        const status = isAuto ? 'AUTO SUCCESS' : (isConfirmed ? 'MANUAL CONFIRMED' : (isPending ? 'PENDING (auto failed)' : p.type));
+        const status = isAuto ? 'PAYSTACK SUCCESS' : isConfirmed ? 'MANUAL CONFIRMED' : p.transferStatus === 'awaiting_approval' ? 'AWAITING COMMISSIONER' : p.transferStatus === 'rejected' ? 'REJECTED' : isPending ? 'PAYSTACK ' + String(p.transferStatus || 'UNVERIFIED').toUpperCase() : p.type;
         const statusClass = (isAuto || isConfirmed) ? 'bg-[#00ff85] text-black' : 'bg-amber-600';
         payoutHtml += `
           <div class="mb-2 p-2 bg-black/30 rounded text-xs">
@@ -1487,8 +1515,8 @@ async function loadAdminOverview() {
     // PENDING only for auto-fail cases (manual is the fallback option, not default)
     const pendingWrap = document.createElement('div');
     pendingWrap.className = 'mt-4 p-4 bg-[#161616] border border-[#ff9900] rounded-2xl';
-    const pendingPayouts = (data.recentLedger || []).filter(l => l.type === 'payout_requested' && (l.amount || 0) < 0);
-    let pendingHtml = '<div class="font-semibold mb-2 text-[#ff9900]">PENDING PAYOUTS — AUTO FAILED (manual transfer is fallback ONLY; confirm here after you pay outside)</div>';
+    const pendingPayouts = (data.recentLedger || []).filter(l => l.type === 'payout_requested' && (l.amount || 0) < 0 && ['failed','reversed'].includes(l.transferStatus));
+    let pendingHtml = '<div class="font-semibold mb-2 text-[#ff9900]">FAILED PAYSTACK TRANSFERS — MANUAL FALLBACK ONLY (check provider before any external payment)</div>';
     if (pendingPayouts.length) {
       pendingPayouts.forEach(p => {
         const mgr = (data.managers || []).find(m => m.id === p.managerId);
@@ -1739,6 +1767,24 @@ async function bulkUpdateIdsCsv() {
   }
   alert(`Bulk update attempted for ${updated} entries. Refresh to see. Safe for existing paid (preserves).`);
   loadAdminOverview();
+}
+
+
+async function approveWithdrawalRequest(id) {
+  if(!confirm('Approve this wallet withdrawal and initiate the Paystack bank transfer? This transfers real funds.'))return;
+  try{
+    const res=await fetchJSON('/api/admin/withdrawals/'+encodeURIComponent(id)+'/approve',{method:'POST',body:JSON.stringify({})});
+    alert(res.message||'Commissioner decision recorded.');await loadAdminOverview();
+  }catch(e){alert('Withdrawal approval could not be confirmed: '+e.message+' Check Paystack and ledger before retrying.');await loadAdminOverview();}
+}
+async function rejectWithdrawalRequest(id) {
+  const reason=prompt('Reason for rejecting this withdrawal (wallet reserve will be returned):','Commissioner did not approve this request');
+  if(reason===null)return;
+  if(!confirm('Reject this withdrawal request and restore the reserved wallet balance?'))return;
+  try{
+    const res=await fetchJSON('/api/admin/withdrawals/'+encodeURIComponent(id)+'/reject',{method:'POST',body:JSON.stringify({reason})});
+    alert(res.message||'Withdrawal rejected and wallet restored.');await loadAdminOverview();
+  }catch(e){alert('Withdrawal rejection could not be confirmed: '+e.message+' Check the ledger before retrying.');await loadAdminOverview();}
 }
 
 async function confirmManualPayout(managerId, amount) {
@@ -3738,14 +3784,14 @@ async function requestPayout() {
     alert('Amount too small after fee.');
     return;
   }
-  if (!confirm(`Withdraw ₦${gross} from wallet? You will receive ₦${net} in bank (₦${fee} fee deducted). ₦${net} will be sent to Paystack. Confirm?`)) return;
+  if (!confirm(`Request withdrawal of ₦${gross} from wallet? ₦${net} would go to your bank after a ₦${fee} fee. The amount will be reserved, but no transfer happens until the commissioner approves. Submit request?`)) return;
 
   try {
     const res = await fetchJSON('/api/wallet/request-payout', {
       method: 'POST',
       body: JSON.stringify({ amount: net, fee })
     });
-    alert(res.message || `Requested. You receive ₦${net} (net after fee). Check your bank and ledger.`);
+    alert(res.message || `Request submitted for commissioner approval. ₦${net} will only transfer after approval.`);
     // Refresh data
     const me = await fetchJSON('/api/me');
     currentManager = normalizeAdmin(me.manager);
@@ -3927,7 +3973,7 @@ async function submitBankForm(ev, type) {
       method: 'POST',
       body: JSON.stringify({ payoutDetails: details })
     });
-    alert('Bank details saved. Auto Paystack payouts enabled for wallet requests and settlements.');
+    alert('Bank details saved. All withdrawal requests require commissioner approval before bank transfers.');
     currentManager.payoutDetails = details;
     closeBankModal();
 
@@ -3938,7 +3984,7 @@ async function submitBankForm(ev, type) {
       if (oldW) oldW.remove();
       const hasBankNow = !!(details && details.length > 10);
       const bankStatusNow = hasBankNow 
-        ? `<span class="text-[#00ff85] text-xs ml-1">✓ Bank on file — auto Paystack payouts enabled</span>` 
+        ? `<span class="text-[#00ff85] text-xs ml-1">✓ Bank on file — withdrawals require admin approval</span>` 
         : `<span class="text-amber-400 text-xs ml-1">⚠ No bank set</span>`;
       const wEl = document.createElement('div');
       wEl.className = 'wallet-row mt-2 text-sm flex flex-wrap items-center gap-x-3 gap-y-1';
