@@ -6368,6 +6368,7 @@ async function recordWithdrawalStatus(entry,status,manager,detail=""){
   }
   const oldStatus=entry.transferStatus;
   entry.transferStatus=status;
+  if(["success","failed","reversed"].includes(status)) delete entry.transferCode;
   entry.type=status==="success"?"payout_completed":"payout_requested";
   entry.note=status==="success"?"Verified Paystack withdrawal successful":status==="otp_required"?"Commissioner approved; Paystack OTP needed before funds are released":status==="pending"?"Paystack withdrawal pending verification — DO NOT pay manually":status==="reversed"?"Paystack withdrawal reversed — admin review required":"Paystack withdrawal failed — admin review required";
   entry.transferUpdatedAt=nowISO();
@@ -6514,6 +6515,8 @@ app.post("/api/admin/withdrawals/:id/finalize-otp", async (req,res) => {
     }
     entry.otpAttempts=Number(entry.otpAttempts||0)+1;
     entry.otpLastAttemptAt=nowISO();
+    entry.transferStatus="otp_finalizing";
+    entry.note="OTP finalization in progress — never retry or initiate another payout until Paystack status is verified.";
     await persistStore();
     const body=JSON.stringify({transfer_code:entry.transferCode,otp});
     const result=await new Promise(resolve=>{
@@ -6531,13 +6534,23 @@ app.post("/api/admin/withdrawals/:id/finalize-otp", async (req,res) => {
     // Definitive rejection keeps the same Paystack transfer available for
     // another OTP attempt. Unknown outcomes must NOT be retried blindly.
     if(!result.uncertain && (!result.body?.status || Number(result.httpStatus)>=400)){
+      entry.transferStatus="otp_required";
+      entry.note="Paystack rejected OTP; another commissioner OTP may be entered for the SAME transfer.";
+      await persistStore();
       await logEvent("transfer_otp_rejected",{withdrawalId:id,attempt:entry.otpAttempts});
       return res.status(400).json({error:"Paystack did not accept that OTP. Check the code; do not request a second withdrawal."});
+    }
+    if(result.uncertain){
+      // Do not release the OTP lock after network uncertainty; wait for
+      // provider verification/webhook or manual reconciliation.
+      return res.status(503).json({error:"Paystack OTP result is uncertain. Transfer is locked for verification; do not retry or create another payout."});
     }
     // Successful finalize API responses may still require asynchronous
     // provider settlement. If Paystack is still asking for OTP, preserve
     // the code and do not lose the ability to finalize this same transfer.
     if(String(result.body?.data?.status||"").toLowerCase()==="otp"){
+      entry.transferStatus="otp_required";
+      await persistStore();
       return res.status(409).json({error:"Paystack still requires OTP for this transfer. Confirm the OTP and try again without creating another withdrawal."});
     }
     entry.otpFinalizedAt=nowISO();
