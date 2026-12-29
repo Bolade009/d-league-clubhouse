@@ -3497,6 +3497,16 @@ async function createTransferRecipient(mgr) {
 }
 
 async function initiateTransfer(managerId, amount, reason, suppliedReference) {
+  // Defense in depth: only a persisted commissioner-approved request can reach Paystack.
+  const approved = (getStore().ledger || []).some(l =>
+    l.managerId === managerId && l.transferReference === suppliedReference &&
+    l.transferStatus === "pending" && !!l.approvedAt && l.approvedBy === ADMIN_EMAIL &&
+    Number(l.bankAmount) === Number(amount)
+  );
+  if (!approved) {
+    await logEvent("transfer_blocked_no_approval", { managerId, reference: suppliedReference || null });
+    return { success: false, reason: "Commissioner approval required" };
+  }
   const mgr = getManagerById(managerId);
   if (!mgr || amount <= 0 || !PAYSTACK_SECRET) {
     await logEvent("transfer_skipped", { managerId, amount });
@@ -5591,7 +5601,7 @@ app.post("/api/admin/confirm-payout", async (req, res) => {
     (l.type === "payout_requested" || l.type === "payout_completed" || l.type === "payout_confirmed")
   );
 
-  if(payoutEntry?.transferStatus==="pending"||payoutEntry?.transferStatus==="success"||payoutEntry?.transferStatus==="manual-confirmed")return res.status(409).json({error:"Verify transfer status; pending or completed withdrawals must not be paid manually."});
+  if(["pending","success","manual-confirmed","awaiting_approval","rejected"].includes(payoutEntry?.transferStatus))return res.status(409).json({error:"Verify transfer status; pending or completed withdrawals must not be paid manually."});
   if (payoutEntry) {
     payoutEntry.transferStatus="manual-confirmed";
     payoutEntry.note = `Payout confirmed by admin — manual bank transfer completed.`;
@@ -6235,6 +6245,17 @@ app.post("/api/admin/prediction/:id/settle", async (req, res) => {
 
 // Manager requests payout from wallet to their bank (Paystack transfer)
 const withdrawalInFlight=new Set();
+const withdrawalApprovalInFlight=new Set();
+function isPaidManagerForWithdrawal(s, managerId) {
+  return (s.payments || []).some(p =>
+    p.managerId === managerId && p.status === "confirmed" &&
+    (p.competition === "fpl" || p.competition === "ucl")
+  );
+}
+function findPendingApproval(s,id) {
+  return (s.ledger || []).find(l => l.id === id &&
+    l.type === "payout_requested" && l.transferStatus === "awaiting_approval");
+}
 function transferStatus(result){
   if(result?.uncertain)return "pending";
   const status=String(result?.data?.status||"").toLowerCase();
@@ -6268,24 +6289,91 @@ app.post("/api/wallet/request-payout", async (req, res) => {
     };
     if(!Number.isFinite(amountToBank)||amountToBank<=0||!Number.isFinite(gross)||clientFee!==fee)return fail("Invalid withdrawal amount or fee.");
     const s=await loadStore();
+    if(!isPaidManagerForWithdrawal(s,mgr.id))return fail("Only paid FPL or UCL managers may withdraw.");
     if(gross>getWalletBalance(mgr.id))return fail("Insufficient wallet balance.");
     if(!mgr.payoutDetails)return fail("No bank details saved.");
-    if((s.ledger||[]).some(l=>l.managerId===mgr.id&&l.type==="payout_requested"&&l.transferStatus==="pending"))return fail("A previous transfer is awaiting provider confirmation.");
+    if((s.ledger||[]).some(l=>l.managerId===mgr.id&&l.type==="payout_requested"&&["pending","awaiting_approval"].includes(l.transferStatus)))return fail("You already have a withdrawal awaiting approval or provider confirmation.");
     const id=generateId("ldg"),reference="DL-PAYOUT-"+crypto.randomBytes(12).toString("hex");
-    const entry={id,type:"payout_requested",managerId:mgr.id,amount:-gross,bankAmount:amountToBank,fee,transferReference:reference,transferStatus:"pending",note:"Withdrawal reserved before Paystack request — pending",at:nowISO(),payoutDetails:mgr.payoutDetails};
+    const entry={id,type:"payout_requested",managerId:mgr.id,amount:-gross,bankAmount:amountToBank,fee,transferReference:reference,transferStatus:"awaiting_approval",note:"Wallet balance reserved — awaiting commissioner approval; no bank transfer initiated",at:nowISO(),payoutDetails:mgr.payoutDetails};
     s.ledger.push(entry);
     await persistStore();
     if(!db||!JSON.parse(db.prepare("SELECT value FROM store WHERE key = 'ledger'").get()?.value||"[]").some(l=>l.id===id)){
       return res.status(503).json({error:"Withdrawal reserve not persisted. No bank transfer initiated; contact admin."});
     }
-    await queueAdminEvent("withdrawal:"+id+":requested","DLeague | Withdrawal requested",["Manager: "+mgr.displayName,"Bank amount: "+notificationMoney(amountToBank),"Reference: "+reference,"Wallet debit reserved; provider confirmation pending."],true);
-    const result=await initiateTransfer(mgr.id,amountToBank,"Wallet withdrawal",reference);
-    const current=(await loadStore()).ledger.find(l=>l.id===id)||entry;
-    if(current.transferStatus==="pending")await recordWithdrawalStatus(current,transferStatus(result),mgr);
-    const status=current.transferStatus;
-    return res.json({ok:true,requested:amountToBank,fee,totalDeducted:gross,newBalance:getWalletBalance(mgr.id),status,message:status==="success"?"Withdrawal successful. Check your bank.":status==="pending"?"Withdrawal pending Paystack verification. Do not submit again.":"Withdrawal failed; admin has been notified for review."});
+    await queueAdminEvent("withdrawal:"+id+":requested","DLeague | Withdrawal approval required",["Manager: "+mgr.displayName,"Bank amount: "+notificationMoney(amountToBank),"Reference: "+reference,"Wallet debit reserved. NO Paystack transfer initiated. Review in Admin Cockpit."],true);
+    await logEvent("withdrawal_approval_requested",{managerId:mgr.id,withdrawalId:id,bankAmount:amountToBank});
+    return res.json({ok:true,requested:amountToBank,fee,totalDeducted:gross,newBalance:getWalletBalance(mgr.id),status:"awaiting_approval",message:"Withdrawal request submitted. The commissioner must approve it before any bank transfer can begin."});
   }catch(e){console.error("[withdrawal]",String(e.message).slice(0,150));return res.status(503).json({error:"Withdrawal could not be confirmed. Check the wallet and contact admin before retrying."});}
   finally{withdrawalInFlight.delete(mgr.id);}
+});
+
+
+/** Commissioner-only payout decision. Requests cannot bypass this approval step. */
+app.post("/api/admin/withdrawals/:id/approve", async (req,res) => {
+  if(!isAdminRequest(req))return res.status(401).json({error:"Commissioner authorization required"});
+  const id=String(req.params.id || "");
+  if(!id || id.length>150)return res.status(400).json({error:"Invalid withdrawal ID"});
+  if(withdrawalApprovalInFlight.has(id))return res.status(409).json({error:"This withdrawal is already being reviewed"});
+  withdrawalApprovalInFlight.add(id);
+  try {
+    const s=await loadStore(),entry=findPendingApproval(s,id);
+    if(!entry)return res.status(409).json({error:"Withdrawal is not awaiting approval (or has already been decided)"});
+    const mgr=s.managers.find(m=>m.id===entry.managerId);
+    if(!mgr || !isPaidManagerForWithdrawal(s,entry.managerId))return res.status(409).json({error:"Manager is not paid and eligible. Reject this request."});
+    if(!entry.payoutDetails || entry.payoutDetails!==mgr.payoutDetails)return res.status(409).json({error:"Bank details changed since request. Reject and ask manager to request again."});
+    if(!PAYSTACK_SECRET)return res.status(503).json({error:"Paystack is unavailable. No transfer initiated."});
+    if(!(Number(entry.bankAmount)>0) || !(Number(entry.fee)>=0) ||
+       Number(entry.amount)!==-(Number(entry.bankAmount)+Number(entry.fee)))
+      return res.status(409).json({error:"Withdrawal amount does not reconcile; reject and investigate."});
+    entry.transferStatus="pending";
+    entry.approvedAt=nowISO();
+    entry.approvedBy=ADMIN_EMAIL;
+    entry.note="Commissioner approved; Paystack transfer awaiting verification";
+    await persistStore();
+    const saved=db && JSON.parse(db.prepare("SELECT value FROM store WHERE key = 'ledger'").get()?.value || "[]").find(l=>l.id===id);
+    if(!saved || saved.transferStatus!=="pending" || saved.approvedBy!==ADMIN_EMAIL)
+      return res.status(503).json({error:"Approval not durably saved. No transfer initiated. Investigate before retrying."});
+    await logEvent("withdrawal_approved",{managerId:mgr.id,withdrawalId:id,amount:entry.bankAmount});
+    await queueAdminEvent("withdrawal:"+id+":approved","DLeague | Withdrawal approved",["Manager: "+mgr.displayName,"Bank amount: "+notificationMoney(entry.bankAmount),"Reference: "+entry.transferReference,"Commissioner approved. Initiating Paystack transfer."],true);
+    const result=await initiateTransfer(mgr.id,Number(entry.bankAmount),"Commissioner-approved wallet withdrawal",entry.transferReference);
+    const current=(await loadStore()).ledger.find(l=>l.id===id)||entry;
+    if(current.transferStatus==="pending")await recordWithdrawalStatus(current,transferStatus(result),mgr);
+    return res.json({ok:true,status:current.transferStatus,message:current.transferStatus==="success"?"Paystack confirmed withdrawal.":current.transferStatus==="pending"?"Transfer initiated; awaiting Paystack verification.":"Transfer was not completed; review before manual payout."});
+  } catch(e) {
+    console.error("[withdrawal-approval]",String(e.message).slice(0,150));
+    return res.status(503).json({error:"Approval could not be confirmed. Check Paystack and ledger before retrying."});
+  } finally {withdrawalApprovalInFlight.delete(id);}
+});
+
+app.post("/api/admin/withdrawals/:id/reject", async (req,res) => {
+  if(!isAdminRequest(req))return res.status(401).json({error:"Commissioner authorization required"});
+  const id=String(req.params.id || "");
+  if(!id || id.length>150)return res.status(400).json({error:"Invalid withdrawal ID"});
+  if(withdrawalApprovalInFlight.has(id))return res.status(409).json({error:"This withdrawal is already being reviewed"});
+  withdrawalApprovalInFlight.add(id);
+  try {
+    const s=await loadStore(),entry=findPendingApproval(s,id);
+    if(!entry)return res.status(409).json({error:"Withdrawal is not awaiting approval (or has already been decided)"});
+    const gross=-Number(entry.amount);
+    if(!(gross>0) || !Number.isFinite(gross))return res.status(409).json({error:"Invalid reserved debit. Manual audit required."});
+    const reason=String(req.body?.reason || "Commissioner rejected withdrawal").trim().slice(0,220);
+    entry.transferStatus="rejected";
+    entry.rejectedAt=nowISO();
+    entry.rejectedBy=ADMIN_EMAIL;
+    entry.note="Commissioner rejected before bank transfer: "+reason;
+    const reversalId=generateId("ldg");
+    s.ledger.push({id:reversalId,type:"payout_reversal",managerId:entry.managerId,amount:gross,relatedWithdrawalId:id,note:"Wallet reservation released — "+reason,at:nowISO()});
+    await persistStore();
+    const saved=db && JSON.parse(db.prepare("SELECT value FROM store WHERE key = 'ledger'").get()?.value || "[]");
+    if(!saved || !saved.some(l=>l.id===id&&l.transferStatus==="rejected") || !saved.some(l=>l.id===reversalId))
+      return res.status(503).json({error:"Rejection persistence not verified. Check ledger before retrying."});
+    await logEvent("withdrawal_rejected_by_admin",{managerId:entry.managerId,withdrawalId:id,reversalId});
+    await queueAdminEvent("withdrawal:"+id+":rejected","DLeague | Withdrawal rejected",["Manager: "+(s.managers.find(m=>m.id===entry.managerId)?.displayName||entry.managerId),"Amount restored: "+notificationMoney(gross),"Reason: "+reason,"No bank transfer initiated."],true);
+    return res.json({ok:true,status:"rejected",message:"Withdrawal rejected; reserved wallet balance restored."});
+  } catch(e) {
+    console.error("[withdrawal-rejection]",String(e.message).slice(0,150));
+    return res.status(503).json({error:"Rejection could not be confirmed. Inspect ledger before retrying."});
+  } finally {withdrawalApprovalInFlight.delete(id);}
 });
 
 // Proxy list of Nigerian banks from Paystack (for accurate codes in local forms)
@@ -7552,7 +7640,8 @@ app.get("/api/challenges", async (req, res) => {
 
 app.get("/api/ledger", async (req, res) => {
   const s = await loadStore();
-  res.json({ ledger: s.ledger.slice(0, 80) });
+  // Bank details are private even when the public ledger is displayed.
+  res.json({ ledger: s.ledger.slice(0, 80).map(({payoutDetails, ...entry}) => entry) });
 });
 
 app.get("/api/payouts", async (req, res) => {
@@ -7575,6 +7664,7 @@ app.get("/api/ticker", async (req, res) => {
 
 // Admin-ish overview (no sensitive data)
 app.get("/api/admin/overview", async (req, res) => {
+  if(!isAdminRequest(req))return res.status(401).json({error:"Commissioner authorization required"});
   const s = await loadStore();
   const paidFpl = getEligibleManagers("fpl").length;
   const paidUcl = getEligibleManagers("ucl").length;
@@ -7623,6 +7713,11 @@ app.get("/api/admin/overview", async (req, res) => {
     lastSync: s.settings.lastSyncAt,
     reserveEstimate: await getProjectedPayouts(),
     recentLedger,
+    pendingWithdrawalApprovals:(s.ledger||[]).filter(l=>l.type==="payout_requested"&&l.transferStatus==="awaiting_approval").map(l=>({
+      id:l.id,managerId:l.managerId,displayName:s.managers.find(m=>m.id===l.managerId)?.displayName||l.managerId,
+      gross:-Number(l.amount),bankAmount:Number(l.bankAmount),fee:Number(l.fee),at:l.at,
+      paid:isPaidManagerForWithdrawal(s,l.managerId)
+    })),
     recentEvents,
     challenges: allChallenges,
     sponsorships,
