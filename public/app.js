@@ -1893,7 +1893,7 @@ function isCommissionerClient() {
 function pastPredictionsHtml(active=false) {
   const list = (standingsData && Array.isArray(standingsData.predictions)) ? standingsData.predictions : [];
   const liveId = standingsData && standingsData.currentPrediction && standingsData.currentPrediction.id;
-  const past = list.filter(p => p && p.id !== liveId && (active ? !['settled','superseded'].includes(p.status) : ['settled','superseded'].includes(p.status))).slice().sort((a,b)=>(Number(b.round)||0)-(Number(a.round)||0));
+  const past = list.filter(p => p && p.id !== liveId && (active ? !['settled','superseded','suspended'].includes(p.status) : ['settled','superseded','suspended'].includes(p.status))).slice().sort((a,b)=>(Number(b.round)||0)-(Number(a.round)||0));
   if (!past.length) return '';
   const cards = past.map(p => {
     const winners = Array.isArray(p.winners) ? p.winners : [];
@@ -1903,6 +1903,7 @@ function pastPredictionsHtml(active=false) {
     if (settled && winners.length) result = 'Winners: ' + winners.map(w => escPred(w.displayName || 'Manager')).join(', ');
     else if (settled) result = 'No winner. Prize not paid out.';
     else if (p.status === 'superseded') result = 'Replaced before deadline — entries archived, no payout.';
+    else if (p.status === 'suspended') result = 'Suspended — previous entries retained; no new prizes or entries.';
     else if (p.status === 'locked') result = 'Locked. Waiting to be settled.';
     const reveal = settled || p.status === 'locked' || p.status === 'superseded';
     const picks = reveal
@@ -1933,6 +1934,13 @@ function renderPredictionWeek() {
   const el = $('prediction-week');
   if (!el) return;
   const pred = (standingsData && standingsData.currentPrediction) || null;
+  if (standingsData && standingsData.predictionsDisabled) {
+    el.innerHTML = '<div class="p-5 bg-[#1c1c1c] border border-[#444] rounded-3xl">' +
+      '<div class="font-black text-lg">PREDICTIONS PAUSED</div>' +
+      '<div class="text-sm text-[#aaa] mt-2">Weekly predictions and prizes are suspended. Previous results remain available below.</div>' +
+      '</div>' + pastPredictionsHtml();
+    return;
+  }
   const admin = isCommissionerClient();
   const history = pastPredictionsHtml();
   const active = pastPredictionsHtml(true);
