@@ -29,7 +29,7 @@ const UCL_TEMPLATE = process.env.UCL_FANTASY_API_TEMPLATE || "";
 // Live admin (only this email can see backend admin view + trigger protected actions)
 const ADMIN_EMAIL = "bolade.oladejo@gmail.com";
 // Render should provide a rotated private admin code; fallback preserves legacy login until migrated.
-const ADMIN_ACCESS_CODE = process.env.ADMIN_ACCESS_CODE || "DLeagueAdmin!2026@*";
+const ADMIN_ACCESS_CODE = process.env.ADMIN_ACCESS_CODE || ""; // No public or hardcoded commissioner credential
 
 // No protected auto-restored managers in production. All managers come from real registration + payment.
 
@@ -4475,7 +4475,7 @@ async function ensureAdminManager() {
   s.managers.push(adminMgr);
   await persistStore();
   await logEvent("admin_bootstrapped", { email: ADMIN_EMAIL });
-  console.log(`✅ Admin account ready: ${ADMIN_EMAIL} (code: ${ADMIN_ACCESS_CODE})`);
+  console.log(`✅ Admin account ready: ${ADMIN_EMAIL}`);
 }
 
 
@@ -6252,6 +6252,10 @@ function isPaidManagerForWithdrawal(s, managerId) {
     (p.competition === "fpl" || p.competition === "ucl")
   );
 }
+function isCommissionerWithdrawalRequest(req) {
+  const mgr=getAuthenticatedManager(req);
+  return !!(mgr && mgr.email && mgr.email.toLowerCase()===ADMIN_EMAIL.toLowerCase());
+}
 function findPendingApproval(s,id) {
   return (s.ledger || []).find(l => l.id === id &&
     l.type === "payout_requested" && l.transferStatus === "awaiting_approval");
@@ -6310,7 +6314,7 @@ app.post("/api/wallet/request-payout", async (req, res) => {
 
 /** Commissioner-only payout decision. Requests cannot bypass this approval step. */
 app.post("/api/admin/withdrawals/:id/approve", async (req,res) => {
-  if(!isAdminRequest(req))return res.status(401).json({error:"Commissioner authorization required"});
+  if(!isCommissionerWithdrawalRequest(req))return res.status(401).json({error:"Commissioner login required"});
   const id=String(req.params.id || "");
   if(!id || id.length>150)return res.status(400).json({error:"Invalid withdrawal ID"});
   if(withdrawalApprovalInFlight.has(id))return res.status(409).json({error:"This withdrawal is already being reviewed"});
@@ -6346,7 +6350,7 @@ app.post("/api/admin/withdrawals/:id/approve", async (req,res) => {
 });
 
 app.post("/api/admin/withdrawals/:id/reject", async (req,res) => {
-  if(!isAdminRequest(req))return res.status(401).json({error:"Commissioner authorization required"});
+  if(!isCommissionerWithdrawalRequest(req))return res.status(401).json({error:"Commissioner login required"});
   const id=String(req.params.id || "");
   if(!id || id.length>150)return res.status(400).json({error:"Invalid withdrawal ID"});
   if(withdrawalApprovalInFlight.has(id))return res.status(409).json({error:"This withdrawal is already being reviewed"});
@@ -7664,7 +7668,7 @@ app.get("/api/ticker", async (req, res) => {
 
 // Admin-ish overview (no sensitive data)
 app.get("/api/admin/overview", async (req, res) => {
-  if(!isAdminRequest(req))return res.status(401).json({error:"Commissioner authorization required"});
+  if(!isCommissionerWithdrawalRequest(req))return res.status(401).json({error:"Commissioner login required"});
   const s = await loadStore();
   const paidFpl = getEligibleManagers("fpl").length;
   const paidUcl = getEligibleManagers("ucl").length;
