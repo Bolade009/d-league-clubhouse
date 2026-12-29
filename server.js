@@ -3342,7 +3342,7 @@ async function settleAutomaticPredictions(s,round){
   const rows=finalRoundScores(s,"fpl",round);
   const event=fplEvents.find(e=>Number(e.id)===round&&officialFplFinal(e));
   if(!rows||!event)return;
-  for(const pred of getPredictionsList(s).filter(p=>p.metric&&Number(p.round)===round&&!["settled","superseded"].includes(p.status))){
+  for(const pred of getPredictionsList(s).filter(p=>p.metric&&Number(p.round)===round&&["open","locked"].includes(p.status))){
     const avg=event.average_entry_score;
     let answer,answers;
     if(pred.answerType){answers=await resolveOpenPrediction(pred,rows,event,s);if(answers===null)continue;answer=answers.length?answers.join(" / "):"Void — no verifiable winning answer";}
@@ -7207,7 +7207,8 @@ app.get("/api/standings", async (req, res) => {
     history: {
       weekly: (s.settings.history && s.settings.history.weekly) || []
     },
-    currentPrediction: predictionForViewer(livePrediction(s), predViewerId),
+    predictionsDisabled: PREDICTIONS_DISABLED || !!s.settings?.predictionsDisabled,
+    currentPrediction: (PREDICTIONS_DISABLED || s.settings?.predictionsDisabled) ? null : predictionForViewer(livePrediction(s), predViewerId),
     predictions: (s.settings.predictions || []).map(p => predictionForViewer(p, predViewerId)),
     // Slim UCL scores (no picks) so admin MD entry can re-open without losing values. Fast payload.
     scores: (s.scores || [])
