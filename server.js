@@ -6352,17 +6352,36 @@ function transferStatus(result){
   const status=String(result?.data?.status||"").toLowerCase();
   if(result?.success&&status==="otp")return "otp_required";
   if(result?.success&&status==="success")return "success";
-  if(!result?.success||["failed","reversed","abandoned","rejected"].includes(status))return "failed";
+  // API/network rejection alone is not proof that funds did not move.
+  // Keep the debit reserved until a provider verification or signed webhook.
+  if(["failed","reversed","abandoned","rejected"].includes(status))return "pending";
   return "pending";
 }
 async function recordWithdrawalStatus(entry,status,manager,detail=""){
   if(entry.transferStatus==="success"&&status==="pending")return;
   if(entry.transferStatus==="failed"&&status==="pending")return;
   if(entry.transferStatus==="reversed"&&status!=="reversed")return;
+  if((entry.transferStatus==="failed"||entry.transferStatus==="reversed")&&status==="success"){
+    await queueAdminEvent("withdrawal:"+entry.id+":conflict","DLeague | Withdrawal status conflict",[
+      "Reference: "+entry.transferReference,"Paystack now reports success after a failure/reversal. Manual reconciliation required."]);
+    return;
+  }
+  const oldStatus=entry.transferStatus;
   entry.transferStatus=status;
   entry.type=status==="success"?"payout_completed":"payout_requested";
   entry.note=status==="success"?"Verified Paystack withdrawal successful":status==="otp_required"?"Commissioner approved; Paystack OTP needed before funds are released":status==="pending"?"Paystack withdrawal pending verification — DO NOT pay manually":status==="reversed"?"Paystack withdrawal reversed — admin review required":"Paystack withdrawal failed — admin review required";
   entry.transferUpdatedAt=nowISO();
+  if(["failed","reversed"].includes(status)){
+    const s=getStore();
+    if(!(s.ledger||[]).some(l=>l.relatedWithdrawalId===entry.id&&l.type==="payout_reversal")){
+      const gross=-Number(entry.amount);
+      if(Number.isFinite(gross)&&gross>0){
+        s.ledger.push({id:generateId("ldg"),type:"payout_reversal",managerId:entry.managerId,
+          amount:gross,relatedWithdrawalId:entry.id,at:nowISO(),
+          note:"Verified Paystack "+status+" — reserved wallet balance restored once"});
+      }
+    }
+  }
   await persistStore();
   await queueAdminEvent("withdrawal:"+entry.id+":"+status,"DLeague | Withdrawal "+status,["Manager: "+(manager?.displayName||entry.managerId),"Bank amount: "+notificationMoney(entry.bankAmount||Math.abs(entry.amount||0)),"Reference: "+(entry.transferReference||entry.id),entry.note,detail].filter(Boolean),true);
 }
@@ -6514,6 +6533,12 @@ app.post("/api/admin/withdrawals/:id/finalize-otp", async (req,res) => {
     if(!result.uncertain && (!result.body?.status || Number(result.httpStatus)>=400)){
       await logEvent("transfer_otp_rejected",{withdrawalId:id,attempt:entry.otpAttempts});
       return res.status(400).json({error:"Paystack did not accept that OTP. Check the code; do not request a second withdrawal."});
+    }
+    // Successful finalize API responses may still require asynchronous
+    // provider settlement. If Paystack is still asking for OTP, preserve
+    // the code and do not lose the ability to finalize this same transfer.
+    if(String(result.body?.data?.status||"").toLowerCase()==="otp"){
+      return res.status(409).json({error:"Paystack still requires OTP for this transfer. Confirm the OTP and try again without creating another withdrawal."});
     }
     entry.otpFinalizedAt=nowISO();
     entry.transferStatus="pending";
