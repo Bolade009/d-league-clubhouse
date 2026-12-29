@@ -12,6 +12,8 @@ This file is the **current** product truth. Ignore stale numbers in the original
 3. **Strict FPL vs UCL.** Separate pots, standings, spotlight, winners roll, pay boxes, club names. No mix in UI. Beefs are **FPL-only**.
 4. **Paid is per competition.** FPL paid unlocks FPL only; UCL paid unlocks UCL only. Never “partially paid”. Admin has **no team** (`bolade.oladejo@gmail.com`).
 5. **Push/commit when asked.** Do not dump conversation exports into git.
+6. **Commissioner approves EVERY bank withdrawal.** Only paid FPL/UCL managers may request withdrawal. Reserve debit first with `awaiting_approval`, then only the authenticated commissioner can approve and call Paystack. Rejections must make an equal positive reversal in the ledger. Never expose approval to unauthenticated callers or silently reenable automatic payouts.
+7. **No public admin credentials.** Commissioner access code is private `ADMIN_ACCESS_CODE` in Render, never a hardcoded fallback or logged plaintext.
 
 ## Money (live)
 
