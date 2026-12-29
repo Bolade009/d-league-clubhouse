@@ -1484,6 +1484,33 @@ async function loadAdminOverview() {
       el.addEventListener('click',()=>rejectWithdrawalRequest(el.dataset.rejectWithdrawal)));
     panel.appendChild(approvalWrap);
 
+    // Paystack's OTP is separate from commissioner approval. The OTP is
+    // entered into a password field, submitted only over HTTPS, and never saved.
+    const otpWrap=document.createElement('div');
+    otpWrap.className='mt-4 p-4 bg-[#161616] border-2 border-[#00ff85] rounded-2xl';
+    const otpItems=Array.isArray(data.otpRequiredWithdrawals)?data.otpRequiredWithdrawals:[];
+    let otpHtml='<div class="font-semibold mb-2 text-[#00ff85]">PAYSTACK OTP CONFIRMATION ('+otpItems.length+')</div>';
+    otpHtml+='<p class="text-xs text-[#aaa] mb-3">Only transfers you already approved appear here. Enter the one-time password sent to your registered Paystack business contact. Never share your OTP with a manager.</p>';
+    if(!otpItems.length)otpHtml+='<div class="text-xs text-[#888]">No approved payouts currently waiting for Paystack OTP.</div>';
+    otpItems.forEach(p=>{
+      otpHtml+='<div data-otp-withdrawal-id="'+escApproval(p.id)+'" class="mb-3 p-3 bg-black/40 rounded-xl text-xs">'+
+        '<div class="font-bold text-white">'+escApproval(p.displayName)+'</div>'+
+        '<div>Bank payout: ₦'+Number(p.bankAmount||0).toLocaleString('en-NG')+'</div>'+
+        '<div class="text-[#888]">Reference: '+escApproval(p.reference)+'</div>'+
+        '<label class="block mt-3 text-[#ccc]">Paystack transfer OTP <input type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="8" class="paystack-otp-input block mt-1 p-2 rounded-lg bg-[#222] text-white border border-[#555]" placeholder="One-time password"></label>'+
+        '<button data-finalize-otp="'+escApproval(p.id)+'" class="mt-2 px-3 py-2 bg-[#00ff85] rounded-lg text-black font-bold">FINALIZE WITH PAYSTACK OTP</button>'+
+        '<div class="text-[#888] mt-1">Attempts used: '+Number(p.attempts||0)+'/5</div>'+
+        '</div>';
+    });
+    otpWrap.innerHTML=otpHtml;
+    otpWrap.querySelectorAll('[data-finalize-otp]').forEach(button=>{
+      button.addEventListener('click',()=>{
+        const item=button.closest('[data-otp-withdrawal-id]');
+        finalizeWithdrawalOtp(button.dataset.finalizeOtp,item?.querySelector('.paystack-otp-input'),button);
+      });
+    });
+    panel.appendChild(otpWrap);
+
     // RECENT PAYOUT ACTIVITY — shows auto successes + any manual so admin sees full history/updates + ledger state
     const payoutWrap = document.createElement('div');
     payoutWrap.className = 'mt-4 p-4 bg-[#161616] border border-[#00ff85] rounded-2xl';
@@ -1777,6 +1804,26 @@ async function approveWithdrawalRequest(id) {
     alert(res.message||'Commissioner decision recorded.');await loadAdminOverview();
   }catch(e){alert('Withdrawal approval could not be confirmed: '+e.message+' Check Paystack and ledger before retrying.');await loadAdminOverview();}
 }
+async function finalizeWithdrawalOtp(id,input,button) {
+  const otp=String(input?.value||'').trim();
+  if(!/^\\d{4,8}$/.test(otp))return alert('Enter the Paystack transfer OTP.');
+  if(!confirm('Finalize the commissioner-approved transfer using Paystack OTP? Confirm the beneficiary and amount in Paystack before continuing.'))return;
+  if(button)button.disabled=true;
+  try{
+    const result=await fetchJSON('/api/admin/withdrawals/'+encodeURIComponent(id)+'/finalize-otp',{
+      method:'POST',body:JSON.stringify({otp})
+    });
+    alert(result.message||'OTP submitted; check Paystack transfer status.');
+    await loadAdminOverview();
+  }catch(e){
+    alert('Paystack OTP could not be confirmed: '+e.message+'. Do not make a second transfer.');
+    await loadAdminOverview();
+  }finally{
+    if(input)input.value='';
+    if(button)button.disabled=false;
+  }
+}
+
 async function rejectWithdrawalRequest(id) {
   const reason=prompt('Reason for rejecting this withdrawal (wallet reserve will be returned):','Commissioner did not approve this request');
   if(reason===null)return;
