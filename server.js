@@ -21,6 +21,10 @@ const REQUEST_BODY_LIMIT = Number(process.env.REQUEST_BODY_LIMIT_BYTES || 1024 *
 const EXPORT_TOKEN = process.env.EXPORT_TOKEN || "";
 const SYNC_TOKEN = process.env.SYNC_TOKEN || "";
 const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || "";
+// Recovery safety defaults: commissioner must explicitly re-enable these features.
+const PREDICTIONS_DISABLED = process.env.DLEAGUE_PREDICTIONS_ENABLED !== "true";
+const NEW_REGISTRATIONS_PAUSED = process.env.DLEAGUE_NEW_REGISTRATIONS_ENABLED !== "true";
+const MANUAL_CREDITS_PAUSED = process.env.DLEAGUE_MANUAL_CREDITS_ENABLED !== "true";
 const PAYSTACK_PUBLIC = process.env.PAYSTACK_PUBLIC_KEY || "";
 const PAYSTACK_CALLBACK = process.env.PAYSTACK_CALLBACK_URL || "";
 const LIVE_FPL_TEMPLATE = process.env.LIVE_FPL_API_TEMPLATE || "";
@@ -556,6 +560,7 @@ function upcomingPredictionReminder(s,nextDeadline,managerId,now=Date.now()){
   return ["NEXT GAMEWEEK — GW"+p.round+" PREDICTION IS OPEN",p.title,"Prize: "+notificationMoney(p.prize)+". Entries close: "+deadline+".",submitted?"Your prediction is already recorded. No action needed unless you want to update it before the deadline.":"You have not entered yet. Submit your exact answer before the official deadline: "+clubhouseLink("/?prediction=1#prediction-week")];
 }
 function queuePredictionLaunch(pred){
+  if (PREDICTIONS_DISABLED) return;
   if(!pred?.id||!pred.round||pred.status!=="open"||entryDeadlinePassed(pred.round,pred.deadlineAt))return;
   queueWhatsAppNotice("prediction-launch:"+pred.id,"GW"+pred.round+" PREDICTION IS LIVE",async s=>{
     const p=(s.settings.predictions||[]).find(x=>x.id===pred.id);if(!p||p.status!=="open"||entryDeadlinePassed(p.round,p.deadlineAt))return [];
@@ -752,6 +757,28 @@ app.use('/api/admin/restore-from-export', (req, res, next) => {
 });
 app.use(express.json({ limit: REQUEST_BODY_LIMIT,verify:(req,res,buf)=>{if(req.originalUrl.startsWith("/api/paystack/webhook"))req.rawBody=Buffer.from(buf);} }));
 app.use(express.urlencoded({ extended: false, limit: REQUEST_BODY_LIMIT }));
+// Do not allow a leaked sync key to authorize commissioner actions. Export restore
+// retains its dedicated EXPORT_TOKEN-based recovery auth and rate limiter.
+app.use("/api/admin", (req, res, next) => {
+  if (req.path === "/restore-from-export" || DEMO_MODE) return next();
+  const commissioner = getAuthenticatedManager(req);
+  if (!commissioner || String(commissioner.email || "").toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
+    return res.status(401).json({ error: "Commissioner login required for administrative actions." });
+  }
+  if (req.method === "POST" && req.path === "/manual-credit" && MANUAL_CREDITS_PAUSED) {
+    return res.status(423).json({ error: "Manual wallet credits are paused during financial recovery." });
+  }
+  next();
+});
+// Back-end enforcement: hiding a prediction button would not stop scheduled
+// predictions or prevent the creation of new wallet-winning entries.
+app.use((req, res, next) => {
+  if (PREDICTIONS_DISABLED && req.method === "POST" &&
+      (req.path.startsWith("/api/admin/prediction") || req.path.startsWith("/api/predictions/"))) {
+    return res.status(423).json({ error: "Predictions have been suspended by the commissioner." });
+  }
+  next();
+});
 
 // Serve frontend
 app.use(['/recovery.html', '/recovery.js'], (req, res, next) => {
@@ -1888,11 +1915,17 @@ function signToken(payload) {
 
 function verifyToken(token) {
   try {
+    if (!SYNC_TOKEN || !token || typeof token !== "string") return null;
     const [b64, sig] = token.split(".");
+    if (!b64 || !sig) return null;
     const data = Buffer.from(b64, "base64").toString();
-    const expected = crypto.createHmac("sha256", SYNC_TOKEN || "dev-fallback").update(data).digest("hex");
-    if (expected !== sig) return null;
-    return JSON.parse(data);
+    const expected = Buffer.from(crypto.createHmac("sha256", SYNC_TOKEN).update(data).digest("hex"));
+    const provided = Buffer.from(sig);
+    if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) return null;
+    const decoded = JSON.parse(data);
+    if (!Number.isFinite(decoded?.iat) || decoded.iat > Date.now() + 60000 ||
+        Date.now() - decoded.iat > 24 * 60 * 60 * 1000) return null;
+    return decoded;
   } catch {
     return null;
   }
@@ -3278,6 +3311,18 @@ async function maintainWeeklyEntries(s, events) {
   for(const b of s.beefs||[]) if(["proposed","accepted"].includes(b.status)&&!b.locked&&b.joinDeadline&&entryDeadlinePassed(b.joinDeadline,b.deadlineAt)){
     b.locked=true;b.lockedAt=nowISO();dirty=true;
   }
+  if (PREDICTIONS_DISABLED || s.settings?.predictionsDisabled) {
+    const list = getPredictionsList(s);
+    for (const p of list) {
+      if (p.status === "open") {
+        p.status = "suspended"; p.suspendedAt = nowISO();
+        p.suspendedReason = "Predictions paused; previous entries retained for review.";
+        dirty = true;
+      }
+    }
+    if (dirty) await persistStore();
+    return;
+  }
   const list=getPredictionsList(s);
   for(const p of list) if(p.status==="open"&&p.round&&entryDeadlinePassed(p.round,p.deadlineAt)){
     p.status="locked";p.lockedAt=nowISO();dirty=true;
@@ -3293,6 +3338,7 @@ async function maintainWeeklyEntries(s, events) {
   for(const p of list)if(p.metric&&p.status==="open")queuePredictionLaunch(p);
 }
 async function settleAutomaticPredictions(s,round){
+  if (PREDICTIONS_DISABLED || s.settings?.predictionsDisabled) return;
   const rows=finalRoundScores(s,"fpl",round);
   const event=fplEvents.find(e=>Number(e.id)===round&&officialFplFinal(e));
   if(!rows||!event)return;
@@ -4623,6 +4669,9 @@ app.post("/api/auth/login", async (req, res) => {
 });
 
 app.post("/api/join-request", async (req, res) => {
+  if (NEW_REGISTRATIONS_PAUSED && !DEMO_MODE) {
+    return res.status(423).json({ error: "New DLeague registrations are temporarily paused. Existing managers can still sign in." });
+  }
   if (DEMO_MODE) await seedDemoData();
   const { name, email, fplClubName, fplId, fplLeagueJoined, message } = req.body || {};
   if (!name || !email || !fplClubName) return res.status(400).json({ error: "Name, email and FPL club name required (to confirm league join)" });
@@ -4711,6 +4760,10 @@ app.post("/api/admin/add-manager", async (req, res) => {
 
   const s = await loadStore();
 
+  const deletedEmails = new Set((s.settings?.deletedManagerEmails || []).map(e => String(e).toLowerCase()));
+  if (deletedEmails.has(String(email).toLowerCase())) {
+    return res.status(403).json({ error: "This address cannot be restored through manager creation." });
+  }
   const existing = s.managers.find(m => m.email.toLowerCase() === email.toLowerCase());
 
   // Separate locks for FPL/UCL so admin can control joins independently.
@@ -5978,11 +6031,13 @@ app.get("/api/admin/whatsapp-status",async(req,res)=>{
 
 app.get("/api/predictions", async (req, res) => {
   const s = await loadStore();
+  const suspended = PREDICTIONS_DISABLED || !!s.settings?.predictionsDisabled;
   const viewer = getAuthenticatedManager(req);
   const vid = viewer ? viewer.id : null;
   const list = getPredictionsList(s);
   res.json({
-    current: predictionForViewer(livePrediction(s), vid),
+    disabled: suspended,
+    current: suspended ? null : predictionForViewer(livePrediction(s), vid),
     recent: list.map(p => predictionForViewer(p, vid))
   });
 });
@@ -6448,6 +6503,9 @@ app.post("/api/sponsor", async (req, res) => {
   const mgr = getAuthenticatedManager(req);
   if (!mgr) return res.status(401).json({ error: "Login required" });
   const { sponsorName, target, amount:rawAmount } = req.body || {};
+  if (target === "prediction-week" && PREDICTIONS_DISABLED) {
+    return res.status(423).json({ error: "Prediction sponsorship has been suspended." });
+  }
   const amount=Number(rawAmount);
   if (!sponsorTargetValid(target)||!Number.isSafeInteger(amount)||amount<=0) return res.status(400).json({ error: "Invalid sponsor data" });
   const s = await loadStore();
