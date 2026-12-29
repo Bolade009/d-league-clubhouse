@@ -6393,6 +6393,17 @@ app.post("/api/admin/withdrawals/:id/approve", async (req,res) => {
     if(!(Number(entry.bankAmount)>0) || !(Number(entry.fee)>=0) ||
        Number(entry.amount)!==-(Number(entry.bankAmount)+Number(entry.fee)))
       return res.status(409).json({error:"Withdrawal amount does not reconcile; reject and investigate."});
+    // Verify real funds with Paystack BEFORE consuming commissioner approval.
+    // The amount is in kobo. Keep a modest margin for Paystack's provider fees.
+    const balances = await safeFetchJSON("https://api.paystack.co/balance", 7000,
+      { Authorization: "Bearer " + PAYSTACK_SECRET });
+    const ngn = Array.isArray(balances?.data)
+      ? balances.data.find(row => String(row.currency).toUpperCase() === "NGN") : null;
+    const availableKobo = Number(ngn?.balance);
+    if(!Number.isFinite(availableKobo))
+      return res.status(503).json({error:"Cannot verify live Paystack transfer balance. No transfer initiated; retry after checking Paystack Dashboard."});
+    if(availableKobo < Math.ceil((Number(entry.bankAmount) + 200) * 100))
+      return res.status(409).json({error:"Paystack balance is insufficient for this transfer and provider fees. Top up the Paystack Balance, confirm it is available, then approve this request."});
     entry.transferStatus="pending";
     entry.approvedAt=nowISO();
     entry.approvedBy=ADMIN_EMAIL;
