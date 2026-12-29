@@ -6350,6 +6350,7 @@ function findPendingApproval(s,id) {
 function transferStatus(result){
   if(result?.uncertain)return "pending";
   const status=String(result?.data?.status||"").toLowerCase();
+  if(result?.success&&status==="otp")return "otp_required";
   if(result?.success&&status==="success")return "success";
   if(!result?.success||["failed","reversed","abandoned","rejected"].includes(status))return "failed";
   return "pending";
@@ -6360,7 +6361,7 @@ async function recordWithdrawalStatus(entry,status,manager,detail=""){
   if(entry.transferStatus==="reversed"&&status!=="reversed")return;
   entry.transferStatus=status;
   entry.type=status==="success"?"payout_completed":"payout_requested";
-  entry.note=status==="success"?"Verified Paystack withdrawal successful":status==="pending"?"Paystack withdrawal pending verification — DO NOT pay manually":status==="reversed"?"Paystack withdrawal reversed — admin review required":"Paystack withdrawal failed — admin review required";
+  entry.note=status==="success"?"Verified Paystack withdrawal successful":status==="otp_required"?"Commissioner approved; Paystack OTP needed before funds are released":status==="pending"?"Paystack withdrawal pending verification — DO NOT pay manually":status==="reversed"?"Paystack withdrawal reversed — admin review required":"Paystack withdrawal failed — admin review required";
   entry.transferUpdatedAt=nowISO();
   await persistStore();
   await queueAdminEvent("withdrawal:"+entry.id+":"+status,"DLeague | Withdrawal "+status,["Manager: "+(manager?.displayName||entry.managerId),"Bank amount: "+notificationMoney(entry.bankAmount||Math.abs(entry.amount||0)),"Reference: "+(entry.transferReference||entry.id),entry.note,detail].filter(Boolean),true);
@@ -6383,7 +6384,7 @@ app.post("/api/wallet/request-payout", async (req, res) => {
     if(!isPaidManagerForWithdrawal(s,mgr.id))return fail("Only paid FPL or UCL managers may withdraw.");
     if(gross>getWalletBalance(mgr.id))return fail("Insufficient wallet balance.");
     if(!mgr.payoutDetails)return fail("No bank details saved.");
-    if((s.ledger||[]).some(l=>l.managerId===mgr.id&&l.type==="payout_requested"&&["pending","awaiting_approval"].includes(l.transferStatus)))return fail("You already have a withdrawal awaiting approval or provider confirmation.");
+    if((s.ledger||[]).some(l=>l.managerId===mgr.id&&l.type==="payout_requested"&&["pending","awaiting_approval","otp_required","otp_finalizing"].includes(l.transferStatus)))return fail("You already have a withdrawal awaiting approval or provider confirmation.");
     const id=generateId("ldg"),reference="DL-PAYOUT-"+crypto.randomBytes(12).toString("hex");
     const entry={id,type:"payout_requested",managerId:mgr.id,amount:-gross,bankAmount:amountToBank,fee,transferReference:reference,transferStatus:"awaiting_approval",note:"Wallet balance reserved — awaiting commissioner approval; no bank transfer initiated",at:nowISO(),payoutDetails:mgr.payoutDetails};
     s.ledger.push(entry);
@@ -6440,12 +6441,97 @@ app.post("/api/admin/withdrawals/:id/approve", async (req,res) => {
     await queueAdminEvent("withdrawal:"+id+":approved","DLeague | Withdrawal approved",["Manager: "+mgr.displayName,"Bank amount: "+notificationMoney(entry.bankAmount),"Reference: "+entry.transferReference,"Commissioner approved. Initiating Paystack transfer."],true);
     const result=await initiateTransfer(mgr.id,Number(entry.bankAmount),"Commissioner-approved wallet withdrawal",entry.transferReference);
     const current=(await loadStore()).ledger.find(l=>l.id===id)||entry;
-    if(current.transferStatus==="pending")await recordWithdrawalStatus(current,transferStatus(result),mgr);
-    return res.json({ok:true,status:current.transferStatus,message:current.transferStatus==="success"?"Paystack confirmed withdrawal.":current.transferStatus==="pending"?"Transfer initiated; awaiting Paystack verification.":"Transfer was not completed; review before manual payout."});
+    if(current.transferStatus==="pending") {
+      if(result?.success && String(result.data?.status||"").toLowerCase()==="otp") {
+        const code=String(result.data?.transfer_code||"");
+        if(/^TRF_[A-Za-z0-9_-]{5,100}$/.test(code)) {
+          current.transferCode=code;
+          current.otpRequestedAt=nowISO();
+          await recordWithdrawalStatus(current,"otp_required",mgr);
+        } else {
+          current.note="Paystack requested OTP but gave no usable transfer code; contact Paystack before continuing.";
+          await persistStore();
+        }
+      } else await recordWithdrawalStatus(current,transferStatus(result),mgr);
+    }
+    return res.json({ok:true,status:current.transferStatus,message:current.transferStatus==="otp_required"?"Commissioner approval saved. Paystack has requested OTP. Finalize this specific transfer in the Admin Cockpit.":current.transferStatus==="success"?"Paystack confirmed withdrawal.":current.transferStatus==="pending"?"Transfer initiated; awaiting Paystack verification. Do not pay again.":"Transfer could not be confirmed; review before manual payout."});
   } catch(e) {
     console.error("[withdrawal-approval]",String(e.message).slice(0,150));
     return res.status(503).json({error:"Approval could not be confirmed. Check Paystack and ledger before retrying."});
   } finally {withdrawalApprovalInFlight.delete(id);}
+});
+
+// A SECOND, distinct commissioner action is required when Paystack's
+// transfer API responds with status "otp". Never send/log/retain the OTP itself.
+// A timeout is treated as an uncertain outcome, not a failed withdrawal.
+app.post("/api/admin/withdrawals/:id/finalize-otp", async (req,res) => {
+  if(!isCommissionerWithdrawalRequest(req))return res.status(401).json({error:"Commissioner login required"});
+  if(OUTGOING_TRANSFERS_PAUSED)return res.status(423).json({error:"Outgoing transfers are paused; OTP finalization is unavailable."});
+  const id=String(req.params.id||"");
+  const otp=String(req.body?.otp||"").trim();
+  if(!/^\\d{4,8}$/.test(otp))return res.status(400).json({error:"Enter the Paystack OTP sent to your registered business contact."});
+  if(withdrawalApprovalInFlight.has(id))return res.status(409).json({error:"This withdrawal is already being processed."});
+  withdrawalApprovalInFlight.add(id);
+  try {
+    const s=await loadStore();
+    const entry=(s.ledger||[]).find(l=>l.id===id&&l.type==="payout_requested"&&l.transferStatus==="otp_required");
+    if(!entry)return res.status(409).json({error:"This transfer is not waiting for Paystack OTP. Refresh the payout list; do not initiate another transfer."});
+    if(!entry.transferCode || !entry.approvedAt || entry.approvedBy!==ADMIN_EMAIL)
+      return res.status(409).json({error:"Missing verified commissioner approval or Paystack transfer code."});
+    const mgr=s.managers.find(m=>m.id===entry.managerId);
+    if(!mgr || !isPaidManagerForWithdrawal(s,mgr.id) || entry.payoutDetails!==mgr.payoutDetails)
+      return res.status(409).json({error:"Manager eligibility or payout details changed. Contact administrator."});
+    if(Number(entry.otpAttempts||0)>=5)
+      return res.status(423).json({error:"Too many OTP attempts. Contact Paystack to review this transfer."});
+    const original=await safeFetchJSON("https://api.paystack.co/transfer/verify/"+encodeURIComponent(entry.transferReference),7000,{Authorization:"Bearer "+PAYSTACK_SECRET});
+    const live=original?.data;
+    if(live && (String(live.reference)!==String(entry.transferReference) ||
+      Number(live.amount)!==Math.round(Number(entry.bankAmount)*100)))
+      return res.status(409).json({error:"Paystack transfer details do not match the approved request. Escalate to Paystack."});
+    if(["success","pending","failed","reversed"].includes(String(live?.status||"").toLowerCase())){
+      const finalStatus=String(live.status).toLowerCase();
+      await recordWithdrawalStatus(entry,finalStatus,mgr);
+      return res.json({ok:true,status:finalStatus,message:"Paystack already reports this transfer as "+finalStatus+". No OTP was submitted."});
+    }
+    entry.otpAttempts=Number(entry.otpAttempts||0)+1;
+    entry.otpLastAttemptAt=nowISO();
+    await persistStore();
+    const body=JSON.stringify({transfer_code:entry.transferCode,otp});
+    const result=await new Promise(resolve=>{
+      const request=https.request({hostname:"api.paystack.co",path:"/transfer/finalize_transfer",method:"POST",
+        headers:{Authorization:"Bearer "+PAYSTACK_SECRET,"Content-Type":"application/json","Content-Length":Buffer.byteLength(body)}},response=>{
+        let raw="";
+        response.on("data",chunk=>{if(raw.length<20000)raw+=chunk;});
+        response.on("end",()=>{try{resolve({httpStatus:response.statusCode,body:JSON.parse(raw),uncertain:false});}
+          catch{resolve({httpStatus:response.statusCode,uncertain:true});}});
+      });
+      request.on("error",()=>resolve({uncertain:true}));
+      request.setTimeout(15000,()=>request.destroy(new Error("OTP finalization timeout")));
+      request.write(body);request.end();
+    });
+    // Definitive rejection keeps the same Paystack transfer available for
+    // another OTP attempt. Unknown outcomes must NOT be retried blindly.
+    if(!result.uncertain && (!result.body?.status || Number(result.httpStatus)>=400)){
+      await logEvent("transfer_otp_rejected",{withdrawalId:id,attempt:entry.otpAttempts});
+      return res.status(400).json({error:"Paystack did not accept that OTP. Check the code; do not request a second withdrawal."});
+    }
+    entry.otpFinalizedAt=nowISO();
+    entry.transferStatus="pending";
+    entry.note="OTP submitted; Paystack transfer awaiting independent verification — DO NOT pay again";
+    delete entry.transferCode;
+    await persistStore();
+    const check=await safeFetchJSON("https://api.paystack.co/transfer/verify/"+encodeURIComponent(entry.transferReference),7000,{Authorization:"Bearer "+PAYSTACK_SECRET});
+    if(check?.data?.reference===entry.transferReference &&
+      Number(check.data.amount)===Math.round(Number(entry.bankAmount)*100) &&
+      ["success","failed","reversed"].includes(String(check.data.status).toLowerCase())){
+      await recordWithdrawalStatus(entry,String(check.data.status).toLowerCase(),mgr);
+    }
+    await logEvent("transfer_otp_submitted",{withdrawalId:id,finalStatus:entry.transferStatus});
+    return res.json({ok:true,status:entry.transferStatus,message:entry.transferStatus==="success"?"Paystack verified the transfer was successful.":"OTP submitted. Transfer is awaiting final Paystack verification; do not initiate another transfer."});
+  }catch(err){
+    console.error("[transfer-otp] Review required:",String(err.message||err).slice(0,100));
+    return res.status(503).json({error:"OTP finalization was not confirmed. Inspect Paystack transfer status before taking any other action."});
+  }finally{withdrawalApprovalInFlight.delete(id);}
 });
 
 app.post("/api/admin/withdrawals/:id/reject", async (req,res) => {
@@ -7534,11 +7620,11 @@ async function verifyPendingPayments(){
       await queueAdminEvent("deposit-failed:"+p.reference,"DLeague | Deposit "+data.status,["Manager: "+(getManagerById(p.managerId)?.displayName||p.managerId),"Amount: "+notificationMoney(p.amount),"Reference: "+p.reference]);
     }
   }
-  const withdrawals=(s.ledger||[]).filter(l=>l.type==="payout_requested"&&l.transferReference&&l.transferStatus==="pending").sort((a,b)=>(Date.parse(a.lastVerifiedAt)||0)-(Date.parse(b.lastVerifiedAt)||0)).slice(0,8);
+  const withdrawals=(s.ledger||[]).filter(l=>l.type==="payout_requested"&&l.transferReference&&["pending","otp_required","otp_finalizing"].includes(l.transferStatus)).sort((a,b)=>(Date.parse(a.lastVerifiedAt)||0)-(Date.parse(b.lastVerifiedAt)||0)).slice(0,8);
   for(const entry of withdrawals){
     entry.lastVerifiedAt=nowISO();
     const data=(await safeFetchJSON("https://api.paystack.co/transfer/verify/"+encodeURIComponent(entry.transferReference),6000,{Authorization:"Bearer "+PAYSTACK_SECRET}))?.data;
-    if(data?.reference===entry.transferReference&&Number(data.amount)===Math.round(Number(entry.bankAmount)*100)&&["success","failed","reversed"].includes(data.status)&&entry.transferStatus==="pending")await recordWithdrawalStatus(entry,data.status,getManagerById(entry.managerId));
+    if(data?.reference===entry.transferReference&&Number(data.amount)===Math.round(Number(entry.bankAmount)*100)&&["success","failed","reversed"].includes(data.status)&&["pending","otp_required","otp_finalizing"].includes(entry.transferStatus))await recordWithdrawalStatus(entry,data.status,getManagerById(entry.managerId));
   }
   if(candidates.length||withdrawals.length)await persistStore();
 }
@@ -7824,6 +7910,11 @@ app.get("/api/admin/overview", async (req, res) => {
       id:l.id,managerId:l.managerId,displayName:s.managers.find(m=>m.id===l.managerId)?.displayName||l.managerId,
       gross:-Number(l.amount),bankAmount:Number(l.bankAmount),fee:Number(l.fee),at:l.at,
       paid:isPaidManagerForWithdrawal(s,l.managerId)
+    })),
+    otpRequiredWithdrawals:(s.ledger||[]).filter(l=>l.type==="payout_requested"&&l.transferStatus==="otp_required"&&l.transferCode).map(l=>({
+      id:l.id,managerId:l.managerId,displayName:s.managers.find(m=>m.id===l.managerId)?.displayName||l.managerId,
+      bankAmount:Number(l.bankAmount),reference:l.transferReference,at:l.otpRequestedAt||l.at,
+      attempts:Number(l.otpAttempts||0)
     })),
     recentEvents,
     challenges: allChallenges,
