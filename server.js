@@ -25,6 +25,7 @@ const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || "";
 const PREDICTIONS_DISABLED = process.env.DLEAGUE_PREDICTIONS_ENABLED !== "true";
 const NEW_REGISTRATIONS_PAUSED = process.env.DLEAGUE_NEW_REGISTRATIONS_ENABLED !== "true";
 const MANUAL_CREDITS_PAUSED = process.env.DLEAGUE_MANUAL_CREDITS_ENABLED !== "true";
+const OUTGOING_TRANSFERS_PAUSED = process.env.DLEAGUE_OUTGOING_TRANSFERS_ENABLED !== "true";
 const PAYSTACK_PUBLIC = process.env.PAYSTACK_PUBLIC_KEY || "";
 const PAYSTACK_CALLBACK = process.env.PAYSTACK_CALLBACK_URL || "";
 const LIVE_FPL_TEMPLATE = process.env.LIVE_FPL_API_TEMPLATE || "";
@@ -1908,8 +1909,9 @@ function nowISO() {
 }
 
 function signToken(payload) {
+  if (!SYNC_TOKEN) throw new Error("Session signing key unavailable");
   const data = JSON.stringify(payload);
-  const sig = crypto.createHmac("sha256", SYNC_TOKEN || "dev-fallback").update(data).digest("hex");
+  const sig = crypto.createHmac("sha256", SYNC_TOKEN).update(data).digest("hex");
   return Buffer.from(data).toString("base64") + "." + sig;
 }
 
@@ -1932,7 +1934,7 @@ function verifyToken(token) {
 }
 
 function getAuthenticatedManager(req) {
-  const token = req.headers.authorization?.replace("Bearer ", "") || req.query.token;
+  const token = req.headers.authorization?.replace("Bearer ", "");
   const decoded = verifyToken(token);
   if (!decoded || !decoded.managerId) return null;
   return getManagerById(decoded.managerId);
@@ -3543,6 +3545,10 @@ async function createTransferRecipient(mgr) {
 }
 
 async function initiateTransfer(managerId, amount, reason, suppliedReference) {
+  if (OUTGOING_TRANSFERS_PAUSED) {
+    await logEvent("transfer_paused", { managerId, amount });
+    return { success: false, paused: true };
+  }
   // Defense in depth: only a persisted commissioner-approved request can reach Paystack.
   const approved = (getStore().ledger || []).some(l =>
     l.managerId === managerId && l.transferReference === suppliedReference &&
@@ -4644,20 +4650,37 @@ app.get("/api/config", (req, res) => {
     demoMode: DEMO_MODE,
     paystackPublicKey: DEMO_MODE ? "pk_test_demo" : PAYSTACK_PUBLIC,
     callbackUrl: PAYSTACK_CALLBACK,
+    predictionsDisabled: PREDICTIONS_DISABLED,
+    outgoingTransfersDisabled: OUTGOING_TRANSFERS_PAUSED,
+    newRegistrationsPaused: NEW_REGISTRATIONS_PAUSED,
     competitions: COMPETITIONS,
     liveProjectionTemplate: !!LIVE_FPL_TEMPLATE,
     uclAdapterTemplate: !!UCL_TEMPLATE
   });
 });
 
+// Bounded login retry protection without changing email + access-code login.
+const loginAttempts = new Map();
 app.post("/api/auth/login", async (req, res) => {
   const { email, code } = req.body || {};
+  const key = String(email || "").trim().toLowerCase().slice(0,254);
+  if (!key || key.length < 3) return res.status(400).json({ error: "Enter your registered email." });
+  const prior = loginAttempts.get(key);
+  const now = Date.now();
+  if (prior && prior.until > now && prior.count >= 10) {
+    res.set("Retry-After", String(Math.ceil((prior.until - now) / 1000)));
+    return res.status(429).json({ error: "Too many login attempts. Try again shortly or contact the commissioner." });
+  }
   const s = await loadStore();
-
-  const mgr = s.managers.find(m => m.email.toLowerCase() === String(email || "").toLowerCase());
-  if (!mgr) return res.status(404).json({ error: "Manager not found. Contact the league commissioner to be added and receive your access code + email." });
-  if (mgr.accessCode !== code) return res.status(401).json({ error: "Invalid access code" });
-
+  const mgr = s.managers.find(m => String(m.email || "").toLowerCase() === key);
+  if (!mgr || typeof code !== "string" || mgr.accessCode !== code) {
+    const rec = prior && prior.until > now ? prior : {count:0,until:now+5*60*1000};
+    rec.count++;
+    loginAttempts.set(key,rec);
+    if (loginAttempts.size > 5000) loginAttempts.clear();
+    return res.status(401).json({ error: "Email or access code not recognized. Contact the commissioner if needed." });
+  }
+  loginAttempts.delete(key);
   const token = signToken({ managerId: mgr.id, iat: Date.now() });
   const view = buildManagerView(mgr);
 
@@ -6389,6 +6412,7 @@ app.post("/api/admin/withdrawals/:id/approve", async (req,res) => {
     const mgr=s.managers.find(m=>m.id===entry.managerId);
     if(!mgr || !isPaidManagerForWithdrawal(s,entry.managerId))return res.status(409).json({error:"Manager is not paid and eligible. Reject this request."});
     if(!entry.payoutDetails || entry.payoutDetails!==mgr.payoutDetails)return res.status(409).json({error:"Bank details changed since request. Reject and ask manager to request again."});
+    if(OUTGOING_TRANSFERS_PAUSED)return res.status(423).json({error:"Outgoing transfers are temporarily paused for security. Your payout request remains awaiting commissioner approval."});
     if(!PAYSTACK_SECRET)return res.status(503).json({error:"Paystack is unavailable. No transfer initiated."});
     if(!(Number(entry.bankAmount)>0) || !(Number(entry.fee)>=0) ||
        Number(entry.amount)!==-(Number(entry.bankAmount)+Number(entry.fee)))
