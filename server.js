@@ -5140,8 +5140,17 @@ app.post("/api/admin/restore-from-export", async (req, res) => {
     return res.status(403).json({ error: 'Valid private EXPORT_TOKEN required for restore' });
   }
   try {
-  const { data } = req.body || {};
+  const { data: rawData } = req.body || {};
   const existing = getStore();
+  // Preserve tombstones created after the offsite backup (including accounts
+  // deleted on the short-lived instance following an ephemeral restart).
+  // Deep-copy the uploaded snapshot; never mutate the caller's original input.
+  const data = rawData && typeof rawData === "object" && !Array.isArray(rawData)
+    ? JSON.parse(JSON.stringify(rawData)) : rawData;
+  if (data?.settings && typeof data.settings === "object" && !Array.isArray(data.settings)) {
+    unionDeletedTombstones(data.settings, existing.settings);
+    applyDeletedManagerFilter(data);
+  }
   let incomingCounts;
   try {
     incomingCounts = validateSnapshot(data, existing);
