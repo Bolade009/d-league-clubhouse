@@ -2,6 +2,8 @@
 
 **Welcome to the D League, Manager.**
 
+> **Current withdrawal policy (December 2026):** Prize settlements credit Clubhouse wallets, not bank accounts. Only paid FPL/UCL managers may request bank withdrawals. Every request reserves wallet funds and waits for commissioner approval in the Admin Cockpit. The commissioner either approves a Paystack transfer or rejects the request and releases the wallet reserve. No manager can bypass approval.
+
 **Website:** https://d-league-clubhouse.onrender.com
 
 This is not another fantasy app.  
@@ -22,7 +24,7 @@ We do not mix money pools. FPL contributions stay in FPL pots. UCL stays in UCL 
 
 There are no random sponsors. The prize money comes *only* from the managers who paid to play.
 
-**Example:** Ten managers pay for FPL. The league runs itself. Weekly pots build. At the end of a Gameweek, the winner (or split winners) gets paid straight to their bank. No commissioner typing numbers into a group chat.
+**Example:** Ten managers pay for FPL. The league runs itself. Weekly pots build. At the end of a Gameweek, the winner (or split winners) receives a wallet credit. The commissioner approves every subsequent bank withdrawal.
 
 ---
 
@@ -62,7 +64,7 @@ For FPL the ₦5,000 house fee (for UCL the ₦2,500) covers:
 - Paystack processing + transfer fees on every payout
 - Server, database, SSL, automated weekly syncs and settlement jobs that run 24/7
 - Building and maintaining the beautiful dashboard (lineup viewer, live projections, H2H brackets, wallet)
-- The guarantee that money moves *automatically* without anyone chasing the commissioner at 2am after a Monday night game
+- Automatic scoring and wallet credits, with commissioner review for bank withdrawals
 
 For UCL specifically: ₦10,000 funds the weekly/matchday payouts, ₦2,500 funds the end-of-season overall/final standings pot, and ₦2,500 is the house fee.
 
@@ -116,22 +118,16 @@ When you hit SAVE, we store a clean structured JSON object.
 
 ### How Paystack uses it
 
-Every time the system settles a pot (after a Gameweek or Matchday concludes), or you request a wallet withdrawal:
+A Gameweek or Matchday settlement credits eligible winners' Clubhouse wallets. **No bank transfer happens automatically.** To withdraw, the manager must be paid for FPL or UCL and have sufficient available wallet funds.
 
-1. Backend reads your stored JSON.
-2. Calls Paystack `/transferrecipient` with exactly those fields.
-3. Gets back a `recipient_code`.
-4. Immediately calls `/transfer` to send the exact amount from the league balance to your account.
+1. Submit the withdrawal request. The gross amount, including fee, is reserved.
+2. The commissioner receives an alert and reviews it in **Withdrawals Awaiting Commissioner Approval**.
+3. The commissioner selects **Approve & Send to Paystack** or **Reject & Restore Balance**.
+4. Approval is durably recorded before Paystack's recipient and transfer APIs are called. Rejection restores the reserved balance with a separate ledger reversal.
+5. Any failed or uncertain transfer requires admin review; do not manually pay a request that is still being verified.
 
-No human ever copies your account number into a banking app. No commissioner logs into Paystack manually. It is automatic.
+If bank details change while a withdrawal awaits approval, the commissioner must reject the old request so a new request can be made.
 
-If you win the FPL weekly pot of ₦8,500 in GW 19, after the deadline passes and scores lock, the money leaves the league balance and lands in your bank.
-
-Same for H2H, sponsored beefs, cup runs, and season-end overall pots.
-
-The fields you enter are sent directly to Paystack. This guarantees automatic, accurate transfers when you win.
-
----
 
 ## What Actually Happens During a Season (Concrete Walkthrough)
 
@@ -147,7 +143,7 @@ The fields you enter are sent directly to Paystack. This guarantees automatic, a
   - Weekly winner(s) — 90% split if ties
   - 10% house slice logged
   - H2H results paid
-- For every credited amount, Paystack transfer fires using the JSON bank details you provided.
+- Wallet balances are credited automatically. A separate, commissioner-approved request is required to transfer any balance to a bank.
 - Your wallet updates. You get a line in the ledger. The projections update instantly.
 
 **Mid-season sponsored beef**
@@ -160,7 +156,7 @@ The fields you enter are sent directly to Paystack. This guarantees automatic, a
 - A slice of every paid fee builds overall winner pots, cup pots, H2H season leaderboard money.
 - These pay at the end of phases or full season.
 
-You never have to ask "has the money been sent?" You check the ledger and your bank.
+Monitor your wallet and ledger for prize credits and the approval status of any bank withdrawal.
 
 ---
 
@@ -226,7 +222,7 @@ Then enjoy the ride.
 This is a friends league that behaves like a professional product.
 
 The bank form you just got is not decoration.  
-It is the bridge that makes "I won the weekly" turn into "money is in my GTBank".
+It is how a commissioner-approved withdrawal can reach your bank after your winnings have been credited to your wallet.
 
 Everything else — the lineup viewer, the pots, the auto settlements, the separate FPL/UCL flows — exists to make that moment feel inevitable and fair.
 
