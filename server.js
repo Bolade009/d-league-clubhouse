@@ -41,6 +41,17 @@ const ADMIN_ACCESS_CODE = process.env.ADMIN_ACCESS_CODE || ""; // No public or h
 const FPL_BASE = "https://fantasy.premierleague.com/api";
 const { fetchH2HFixtures } = require("./h2h-fixtures");
 const { snapshotCounts, validateSnapshot } = require("./backup-validation");
+const {decodeBase32,equalText,matchingStep,commissionerSessionKey}=require("./commissioner-auth");
+const ADMIN_TOTP_KEY=decodeBase32(process.env.ADMIN_TOTP_SECRET);
+const ADMIN_SESSION_KEY=commissionerSessionKey(ADMIN_TOTP_KEY,ADMIN_ACCESS_CODE);
+let lastCommissionerTotpStep=-1;
+function commissionerAudit(req,event,extra={}) {
+  const isIP=require("node:net").isIP;
+  const forwarded=String(req.headers["x-forwarded-for"]||"").split(",").map(x=>x.trim()).filter(x=>isIP(x)).slice(0,8);
+  const remote=String(req.socket?.remoteAddress||"");
+  console.info("[SECURITY_AUDIT] "+JSON.stringify({event,at:new Date().toISOString(),
+    peerIp:isIP(remote)?remote:null,forwardedFor:forwarded,...extra}));
+}
 
 // Prefer HTTPS email delivery when explicitly configured; retain legacy SMTP otherwise.
 let mailer = null;
@@ -764,10 +775,15 @@ app.use("/api/admin", (req, res, next) => {
   if (req.path === "/restore-from-export" || DEMO_MODE) return next();
   const commissioner = getAuthenticatedManager(req);
   if (!commissioner || String(commissioner.email || "").toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
+    commissionerAudit(req,"commissioner_action_denied",{method:req.method,status:401});
     return res.status(401).json({ error: "Commissioner login required for administrative actions." });
   }
   if (req.method === "POST" && req.path === "/manual-credit" && MANUAL_CREDITS_PAUSED) {
     return res.status(423).json({ error: "Manual wallet credits are paused during financial recovery." });
+  }
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    const action=String(req.path||"").split("/").slice(0,4).join("/");
+    res.on("finish",()=>commissionerAudit(req,"commissioner_action",{action,method:req.method,status:res.statusCode}));
   }
   next();
 });
@@ -1909,28 +1925,34 @@ function nowISO() {
 }
 
 function signToken(payload) {
-  if (!SYNC_TOKEN) throw new Error("Session signing key unavailable");
-  const data = JSON.stringify(payload);
-  const sig = crypto.createHmac("sha256", SYNC_TOKEN).update(data).digest("hex");
-  return Buffer.from(data).toString("base64") + "." + sig;
+  const mgr=getManagerById(payload.managerId);
+  const admin=String(mgr?.email||"").toLowerCase()===ADMIN_EMAIL.toLowerCase();
+  const key=admin&&!DEMO_MODE?ADMIN_SESSION_KEY:SYNC_TOKEN;
+  if (!key) throw new Error("Session signing key unavailable");
+  const data=JSON.stringify(payload);
+  const sig=crypto.createHmac("sha256",key).update(data).digest("hex");
+  return Buffer.from(data).toString("base64")+"."+sig;
 }
 
 function verifyToken(token) {
   try {
-    if (!SYNC_TOKEN || !token || typeof token !== "string") return null;
-    const [b64, sig] = token.split(".");
-    if (!b64 || !sig) return null;
-    const data = Buffer.from(b64, "base64").toString();
-    const expected = Buffer.from(crypto.createHmac("sha256", SYNC_TOKEN).update(data).digest("hex"));
-    const provided = Buffer.from(sig);
-    if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) return null;
-    const decoded = JSON.parse(data);
-    if (!Number.isFinite(decoded?.iat) || decoded.iat > Date.now() + 60000 ||
-        Date.now() - decoded.iat > 24 * 60 * 60 * 1000) return null;
+    if (!token || typeof token !== "string" || token.length>2048) return null;
+    const parts=token.split(".");
+    if(parts.length!==2 || !/^[a-f0-9]{64}$/.test(parts[1]))return null;
+    const [b64,sig]=parts;
+    const data=Buffer.from(b64,"base64").toString();
+    const decoded=JSON.parse(data);
+    const mgr=getManagerById(decoded?.managerId);
+    if(!mgr)return null;
+    const admin=String(mgr.email||"").toLowerCase()===ADMIN_EMAIL.toLowerCase();
+    const key=admin&&!DEMO_MODE?ADMIN_SESSION_KEY:SYNC_TOKEN;
+    if(!key)return null;
+    const expected=crypto.createHmac("sha256",key).update(data).digest("hex");
+    if(!equalText(expected,sig))return null;
+    const maxAge=admin&&!DEMO_MODE?30*60*1000:24*60*60*1000;
+    if(!Number.isFinite(decoded.iat)||decoded.iat>Date.now()+60000||Date.now()-decoded.iat>maxAge)return null;
     return decoded;
-  } catch {
-    return null;
-  }
+  } catch {return null;}
 }
 
 function getAuthenticatedManager(req) {
@@ -1942,17 +1964,8 @@ function getAuthenticatedManager(req) {
 
 function isAdminRequest(req) {
   if (DEMO_MODE) return true;
-  const adminTok = req.headers['x-admin-token'] || req.headers['x-sync-token'] || req.query.token;
-  if (SYNC_TOKEN && adminTok === SYNC_TOKEN) return true;
-  const bearer = req.headers.authorization?.replace("Bearer ", "") || req.query.token;
-  if (bearer) {
-    const decoded = verifyToken(bearer);
-    if (decoded && decoded.managerId) {
-      const mgr = getManagerById(decoded.managerId);
-      if (mgr && mgr.email && mgr.email.toLowerCase() === ADMIN_EMAIL.toLowerCase()) return true;
-    }
-  }
-  return false;
+  const mgr=getAuthenticatedManager(req);
+  return String(mgr?.email||"").toLowerCase()===ADMIN_EMAIL.toLowerCase();
 }
 
 function getPredictionsList(s) {
@@ -4662,33 +4675,48 @@ app.get("/api/config", (req, res) => {
 // Bounded login retry protection without changing email + access-code login.
 const loginAttempts = new Map();
 app.post("/api/auth/login", async (req, res) => {
-  const { email, code } = req.body || {};
-  const key = String(email || "").trim().toLowerCase().slice(0,254);
-  if (!key || key.length < 3) return res.status(400).json({ error: "Enter your registered email." });
-  const prior = loginAttempts.get(key);
-  const now = Date.now();
-  if (prior && prior.until > now && prior.count >= 10) {
-    res.set("Retry-After", String(Math.ceil((prior.until - now) / 1000)));
-    return res.status(429).json({ error: "Too many login attempts. Try again shortly or contact the commissioner." });
+  const {email,code,otp}=req.body||{};
+  const key=String(email||"").trim().toLowerCase().slice(0,254);
+  if(!key||key.length<3)return res.status(400).json({error:"Enter your registered email."});
+  const admin=key===ADMIN_EMAIL.toLowerCase()&&!DEMO_MODE;
+  const prior=loginAttempts.get(key), now=Date.now();
+  if(prior&&prior.until>now&&prior.count>=10){
+    if(admin)commissionerAudit(req,"commissioner_login_rate_limited");
+    res.set("Retry-After",String(Math.ceil((prior.until-now)/1000)));
+    return res.status(429).json({error:"Too many login attempts. Try again shortly or contact the commissioner."});
   }
-  const s = await loadStore();
-  const mgr = s.managers.find(m => String(m.email || "").toLowerCase() === key);
-  if (!mgr || typeof code !== "string" || mgr.accessCode !== code) {
-    const rec = prior && prior.until > now ? prior : {count:0,until:now+5*60*1000};
+  const fail=()=> {
+    const rec=prior&&prior.until>now?prior:{count:0,until:now+5*60*1000};
     rec.count++;
     loginAttempts.set(key,rec);
-    if (loginAttempts.size > 5000) loginAttempts.clear();
-    return res.status(401).json({ error: "Email or access code not recognized. Contact the commissioner if needed." });
+    if(loginAttempts.size>5000){
+      for(const [k,v] of loginAttempts)if(v.until<=now)loginAttempts.delete(k);
+      for(const k of loginAttempts.keys()){
+        if(loginAttempts.size<=5000)break;
+        if(k!==ADMIN_EMAIL.toLowerCase())loginAttempts.delete(k);
+      }
+    }
+    if(admin)commissionerAudit(req,"commissioner_login_failed");
+    return res.status(401).json({error:"Email, access code or authenticator code not recognized."});
+  };
+  const s=await loadStore();
+  const mgr=s.managers.find(m=>String(m.email||"").toLowerCase()===key);
+  if(!mgr||!equalText(admin?ADMIN_ACCESS_CODE:mgr.accessCode,code)||!code)return fail();
+  if(admin){
+    if(!ADMIN_SESSION_KEY){commissionerAudit(req,"commissioner_mfa_unconfigured");return res.status(503).json({error:"Commissioner authenticator setup required. Contact the service owner."});}
+    if(!otp)return res.json({mfaRequired:true});
+    const last=Math.max(lastCommissionerTotpStep,Number(s.settings?.adminTotpLastStep??-1));
+    const step=matchingStep(ADMIN_TOTP_KEY,otp,last);
+    if(step===null)return fail();
+    lastCommissionerTotpStep=step;
+    s.settings.adminTotpLastStep=step;
+    await persistStore();
+    commissionerAudit(req,"commissioner_login_success");
   }
   loginAttempts.delete(key);
-  const token = signToken({ managerId: mgr.id, iat: Date.now() });
-  const view = buildManagerView(mgr);
-
-  res.json({
-    token,
-    manager: view,
-    message: "Welcome to the D League Clubhouse"
-  });
+  const token=signToken({managerId:mgr.id,iat:Date.now()});
+  const view=buildManagerView(mgr);
+  return res.json({token,manager:view,message:"Welcome to the D League Clubhouse"});
 });
 
 app.post("/api/join-request", async (req, res) => {
@@ -6489,7 +6517,7 @@ app.post("/api/admin/withdrawals/:id/finalize-otp", async (req,res) => {
   if(OUTGOING_TRANSFERS_PAUSED)return res.status(423).json({error:"Outgoing transfers are paused; OTP finalization is unavailable."});
   const id=String(req.params.id||"");
   const otp=String(req.body?.otp||"").trim();
-  if(!/^\\d{4,8}$/.test(otp))return res.status(400).json({error:"Enter the Paystack OTP sent to your registered business contact."});
+  if(!/^\d{4,8}$/.test(otp))return res.status(400).json({error:"Enter the Paystack OTP sent to your registered business contact."});
   if(withdrawalApprovalInFlight.has(id))return res.status(409).json({error:"This withdrawal is already being processed."});
   withdrawalApprovalInFlight.add(id);
   try {

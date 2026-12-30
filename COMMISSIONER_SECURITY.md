@@ -1,0 +1,9 @@
+# Commissioner authentication deployment
+This change separates ordinary manager sessions from commissioner sessions, requires a time-based authenticator code for the commissioner in production, and fixes Paystack numeric OTP validation. Manager sign-in remains email/access code. No monetary configuration is changed.
+Before merging/deploying:
+- Preserve a fresh full live export privately and reconcile in-flight transfers against Paystack; free instances can lose data on deploy. Do not reuse a stale pre-payout export.
+- Provision a unique random 160-bit or longer Base32 secret in the commissioner authenticator app (6 digits, SHA-1, 30 seconds), and store it in Render as ADMIN_TOTP_SECRET. Never commit or transmit it in messages. Store a protected recovery copy.
+- Rotate ADMIN_ACCESS_CODE, SYNC_TOKEN, EXPORT_TOKEN and the Paystack live secret in a coordinated maintenance window; revoke the previous Paystack secret and confirm provider-side transfer OTP is enabled. Keep DLEAGUE_OUTGOING_TRANSFERS_ENABLED=true only when the controls are confirmed.
+- Merge, deploy, restore the fresh export if the instance resets, verify ledger/manager counts and Paystack balances. Log in as commissioner using access code plus authenticator, and as an ordinary manager without MFA. Test the payout flow using an authorized legitimate request (never recreate a paid transfer).
+- SECURITY_AUDIT lines are structured and exclude passwords, TOTP, bank details, tokens, and request bodies. The forwarded address chain is not independently authenticated. Preserve these logs outside the free instance regularly. Do not assume hosting logs are permanently retained.
+The app fails closed for commissioner sign-in if the authenticator secret is missing. Old commissioner sessions are invalidated; new commissioner sessions expire after 30 minutes. The recovery route continues to require the private export token. No secret belongs in source code.

@@ -172,12 +172,19 @@ async function performLogin() {
   }
 
   try {
-    const data = await fetchJSON('/api/auth/login', {
+    let data = await fetchJSON('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, code })
     });
 
+    if (data.mfaRequired) {
+      const otp = prompt('Enter the six-digit code from your DLeague authenticator app.');
+      if (otp === null) return;
+      data = await fetchJSON('/api/auth/login', { method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({email,code,otp:otp.trim()}) });
+    }
+    if (!data.token || !data.manager) throw new Error('Login could not be confirmed.');
     currentToken = data.token;
     currentManager = normalizeAdmin(data.manager);
 
@@ -1806,7 +1813,7 @@ async function approveWithdrawalRequest(id) {
 }
 async function finalizeWithdrawalOtp(id,input,button) {
   const otp=String(input?.value||'').trim();
-  if(!/^\\d{4,8}$/.test(otp))return alert('Enter the Paystack transfer OTP.');
+  if(!/^\d{4,8}$/.test(otp))return alert('Enter the Paystack transfer OTP.');
   if(!confirm('Finalize the commissioner-approved transfer using Paystack OTP? Confirm the beneficiary and amount in Paystack before continuing.'))return;
   if(button)button.disabled=true;
   try{
