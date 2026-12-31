@@ -315,7 +315,7 @@ function queueCompetitionNotice(job) {
         if(nextDeadline){
           lines.push("GW"+nextDeadline.id+" deadline: "+new Date(nextDeadline.deadline_time).toLocaleString("en-GB",{timeZone:"Africa/Lagos",timeZoneName:"short"}));
           const next=(s.settings.predictions||[]).find(p=>Number(p.round)===nextDeadline.id&&p.status==="open"&&Date.parse(p.deadlineAt)>Date.now());
-          if(next)lines.push("Next prediction: "+notificationMoney(next.prize)+" prize. Enter in Clubhouse.");
+          if(next&&!predictionsPausedForNotice(s))lines.push("Next prediction: "+notificationMoney(next.prize)+" prize. Enter in Clubhouse.");
         }
       }
       lines.push(clubhouseLink());queueWhatsAppNotice("round:"+job.key,label+" — RESULTS",async()=>lines,entries[0].at);
@@ -505,7 +505,11 @@ function shortWeeklyPrizeLines(s,round){
     const winners=[...amounts].filter(([,amount])=>amount>0).map(([id,amount])=>names(id)+" "+notificationMoney(amount));
     if(winners.length)lines.push(label+": "+winners.join("; "));
   }
+  if(predictionsPausedForNotice(s))lines.push("🎯 Predictions are suspended; no new prediction prize is announced.");
   return lines;
+}
+function predictionsPausedForNotice(s){
+  return PREDICTIONS_DISABLED || !!s.settings?.predictionsDisabled;
 }
 function weeklyResultDetails(s,round){
   const name=id=>s.managers.find(m=>m.id===id)?.displayName||"Manager";
@@ -513,7 +517,7 @@ function weeklyResultDetails(s,round){
   const preds=(s.settings.predictions||[]).filter(p=>Number(p.round)===round&&p.status!=="superseded");
   const sponsors=(s.sponsorships||[]).filter(sp=>Number(sp.round)===round&&sp.target!=="prediction-week");
   const paidBeef=b=>Object.keys(b.paidBy||{}).filter(id=>Number(b.paidBy[id]?.amount)>=Number(b.stake)).length>=2;
-  const ready=!beefs.some(b=>b.autoSettle&&b.status==="accepted"&&paidBeef(b))&&!preds.some(p=>p.metric&&p.status!=="settled")&&!sponsors.some(sp=>sp.status==="active"&&Number.isFinite(sp.netAmount));
+  const ready=!beefs.some(b=>b.autoSettle&&b.status==="accepted"&&paidBeef(b))&&!preds.some(p=>p.metric&&!predictionsPausedForNotice(s)&&!["settled","suspended","cancelled","declined"].includes(p.status))&&!sponsors.some(sp=>sp.status==="active"&&Number.isFinite(sp.netAmount));
   return {ready,linesFor(managerId){
     const lines=["🔥 BEEF RESULTS"];
     if(!beefs.length)lines.push("No beefs for this gameweek.");
@@ -535,9 +539,12 @@ function weeklyResultDetails(s,round){
       }
     }
     lines.push("🎯 PREDICTION RESULTS");
-    if(!preds.length)lines.push("No prediction for this gameweek.");
+    if(!preds.length)lines.push(predictionsPausedForNotice(s)?"Predictions are suspended.":"No prediction for this gameweek.");
     for(const p of preds){
-      if(p.status!=="settled"){lines.push(p.title+" — awaiting resolution.");continue;}
+      if(p.status!=="settled"){
+        const outcome=predictionsPausedForNotice(s)||p.status==="suspended"?"suspended; no prize announced.": ["cancelled","declined"].includes(p.status)?p.status+"; no prize announced.":"awaiting resolution.";
+        lines.push(p.title+" — "+outcome);continue;
+      }
       const vote=managerId?(p.votes||[]).find(v=>v.managerId===managerId):null;
       const winners=(p.winners||[]).map(w=>name(w.managerId)+" — "+notificationMoney(w.amount)).join("; ");
       lines.push(p.title+" — "+(p.answer?"Correct answer: "+p.answer+". ":"")+(winners?"Winners: "+winners:"No correct prediction; no prize awarded.")+(vote?" Your entry: "+vote.text+".":""));
@@ -553,6 +560,7 @@ function weeklyResultDetails(s,round){
 }
 // Add a personalized reminder to the existing settlement email, not another send.
 function upcomingPredictionReminder(s,nextDeadline,managerId,now=Date.now()){
+  if(predictionsPausedForNotice(s))return [];
   if(!nextDeadline||!Number.isFinite(Date.parse(nextDeadline.deadline_time))||Date.parse(nextDeadline.deadline_time)<=now)return [];
   const p=(s.settings.predictions||[]).find(x=>Number(x.round)===Number(nextDeadline.id)&&x.status==="open"&&Date.parse(x.deadlineAt)>now);
   if(!p)return [];

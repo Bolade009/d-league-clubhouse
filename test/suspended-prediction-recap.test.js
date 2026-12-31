@@ -1,0 +1,10 @@
+"use strict";
+const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path"),vm=require("node:vm");
+const source=fs.readFileSync(path.join(__dirname,"..","server.js"),"utf8");
+const snippet=source.slice(source.indexOf("function shortWeeklyPrizeLines("),source.indexOf("function queuePredictionLaunch("));
+function helpers(disabled){const ctx=vm.createContext({PREDICTIONS_DISABLED:disabled,notificationMoney:n=>"NGN "+n});vm.runInContext(snippet+"\nthis.f={weeklyResultDetails,upcomingPredictionReminder,shortWeeklyPrizeLines};",ctx);return ctx.f;}
+function fixture(status,paused=false){return {settings:{predictionsDisabled:paused,predictions:[{round:18,status,metric:"goals",title:"Test prediction",deadlineAt:"2099-01-01"}]},managers:[],beefs:[],sponsorships:[],ledger:[]};}
+test("suspended GW18 prediction never blocks the verified weekly recap",()=>{const h=helpers(true),s=fixture("suspended");assert.equal(h.weeklyResultDetails(s,18).ready,true);assert.match(h.weeklyResultDetails(s,18).linesFor(null).join(" "),/suspended; no prize announced/);assert.match(h.shortWeeklyPrizeLines(s,18).join(" "),/Predictions are suspended/);});
+test("active prediction blocks only when predictions actually enabled",()=>{assert.equal(helpers(false).weeklyResultDetails(fixture("open"),18).ready,false);assert.equal(helpers(false).weeklyResultDetails(fixture("suspended"),18).ready,true);assert.equal(helpers(false).weeklyResultDetails(fixture("open",true),18).ready,true);});
+test("paused predictions do not advertise upcoming entries",()=>{const h=helpers(true),s=fixture("open");assert.equal(h.upcomingPredictionReminder(s,{id:18,deadline_time:"2099-01-01"},"m").length,0);});
+test("unresolved funded beefs or active sponsorships still block results",()=>{const h=helpers(true),s=fixture("suspended");s.beefs=[{joinDeadline:18,autoSettle:true,status:"accepted",stake:100,paidBy:{a:{amount:100},b:{amount:100}}}];assert.equal(h.weeklyResultDetails(s,18).ready,false);s.beefs=[];s.sponsorships=[{round:18,target:"award",status:"active",netAmount:100}];assert.equal(h.weeklyResultDetails(s,18).ready,false);});
