@@ -2021,7 +2021,17 @@ function requireExportAuth(req, res, next) {
   next();
 }
 
+function credentialPrivateEvent(event, tomb) {
+  const payload = { ...(event.payload || {}) };
+  delete payload.accessCode;
+  delete payload.access_code;
+  const email = String(payload.email || "").trim().toLowerCase();
+  const expunged = !!(tomb && ((email && tomb.emails.has(email)) || (payload.id && tomb.ids.has(payload.id)) || (payload.managerId && tomb.ids.has(payload.managerId))));
+  return { ...event, payload, expunged };
+}
+
 async function logEvent(type, payload) {
+  payload = credentialPrivateEvent({payload}, null).payload;
   const s = await loadStore();
   s.events.unshift({ id: generateId("evt"), type, payload, at: nowISO() });
   if (s.events.length > 200) s.events.length = 200;
@@ -2036,7 +2046,6 @@ async function notifyAdminOfJoinRequest(join) {
   console.log("  Email:  ", join.email);
   console.log("  FPL Club:", join.fplClubName);
   console.log("  FPL ID: ", join.fplId || 'not provided');
-  console.log("  CODE:   ", join.accessCode || 'N/A');
   console.log("  Time:   ", new Date().toISOString());
   console.log("Check admin cockpit for the new manager (no manual code gen needed unless fixing).");
   console.log("========================================\n");
@@ -2050,7 +2059,6 @@ async function notifyAdminOfJoinRequest(join) {
       await mailer.sendMail({
         from: process.env.FROM_EMAIL || ADMIN_EMAIL,
         to: join.email,
-        bcc: ADMIN_EMAIL,
         subject,
         text: simulationNoticeText([text])
       });
@@ -4707,7 +4715,7 @@ app.post("/api/join-request", async (req, res) => {
   const { name, email, fplClubName, fplId, fplLeagueJoined, message } = req.body || {};
   if (!name || !email || !fplClubName) return res.status(400).json({ error: "Name, email and FPL club name required (to confirm league join)" });
 
-  const lowerEmail = email.toLowerCase();
+  const lowerEmail = String(email).trim().toLowerCase();
 
   // Protect admin account - never allow self-request for admin email
   if (lowerEmail === ADMIN_EMAIL.toLowerCase()) {
@@ -4715,6 +4723,7 @@ app.post("/api/join-request", async (req, res) => {
   }
 
   const s = await loadStore();
+  if (deletedManagerSets(s).emails.has(lowerEmail)) return res.status(403).json({error:"This address cannot request access."});
 
   if (!DEMO_MODE) {
     const locked = s.settings.leagueLocked || { fpl: false, ucl: false };
@@ -4796,6 +4805,10 @@ app.post("/api/admin/add-manager", async (req, res) => {
     return res.status(403).json({ error: "This address cannot be restored through manager creation." });
   }
   const existing = s.managers.find(m => m.email.toLowerCase() === email.toLowerCase());
+  if (!DEMO_MODE && existing && accessCode && !validRestoreToken(req)) {
+    return res.status(403).json({error:"Changing an existing access code requires separate owner recovery authorization."});
+  }
+  if (!existing && (typeof accessCode !== "string" || !accessCode.trim())) return res.status(400).json({error:"A new manager requires an access code."});
 
   // Separate locks for FPL/UCL so admin can control joins independently.
   if (!DEMO_MODE) {
@@ -4829,7 +4842,7 @@ app.post("/api/admin/add-manager", async (req, res) => {
       console.log(`[add-manager-update] Updated ${email}. Sidecar now has ${(fresh.managers || []).length} managers`);
     } catch (e) { console.warn("extra sidecar on update failed", e.message); }
     await logEvent("manager_updated_by_admin", { id: existing.id, email, name, fplClubName, fplId });
-    return res.json({ ok: true, manager: { id: existing.id, displayName: name, email, accessCode }, message: "Existing manager updated (details refreshed, paid status and history untouched)." });
+    return res.json({ ok: true, manager: { id: existing.id, displayName: name, email }, message: "Existing manager updated (details refreshed, paid status and history untouched)." });
   }
 
   // New manager - create only if not locked (lock check above)
@@ -4957,12 +4970,14 @@ app.post("/api/admin/restore-paid-manager", async (req, res) => {
     if (!allowed) return res.status(401).json({ error: "Unauthorized" });
   }
 
+  if (!DEMO_MODE && !validRestoreToken(req)) return res.status(403).json({error:"Paid-account recovery requires separate owner recovery authorization."});
   const { managerId, name, email, accessCode, fplClubName, fplId, uclId } = req.body || {};
   if (!managerId || !name || !email || !accessCode) {
     return res.status(400).json({ error: "managerId, name, email, accessCode required to reclaim a paid record" });
   }
 
   const s = await loadStore();
+  if (isTombstonedManager({id:managerId,email},deletedManagerSets(s))) return res.status(403).json({error:"Expunged account cannot be reclaimed."});
   let mgr = s.managers.find(m => m.id === managerId);
   const wasRecovered = !!(mgr && mgr._recoveredFromPayments);
 
@@ -7920,17 +7935,16 @@ app.get("/api/admin/overview", async (req, res) => {
   }));
 
   const recentLedger = (s.ledger || []).slice(-30);
-  const recentEvents = (s.events || []).slice(-50); // more for admin cockpit history
+  const recentEvents = (s.events || []).slice(-50).map(e=>credentialPrivateEvent(e,deletedManagerSets(s))); // never expose login codes via admin history
   const allChallenges = (s.challenges || []);
   const sponsorships = (s.sponsorships || []);
   const totalHouseCommission = (s.ledger || []).filter(l => l.type === "house_commission").reduce((sum, l) => sum + Math.abs(l.amount || 0), 0);
 
-  // Full managers summary for admin insight (includes accessCode for convenience)
+  // Manager summary deliberately excludes login credentials.
   const managersSummary = s.managers.map(m => ({
     id: m.id,
     displayName: m.displayName,
     email: m.email,
-    accessCode: m.accessCode,
     fplClubName: m.fplClubName || '',
     fplPaid: !!s.payments.find(p => p.managerId === m.id && p.competition === 'fpl' && p.status === 'confirmed'),
     uclPaid: !!s.payments.find(p => p.managerId === m.id && p.competition === 'ucl' && p.status === 'confirmed'),
@@ -7941,6 +7955,7 @@ app.get("/api/admin/overview", async (req, res) => {
     wallet: getWalletBalance(m.id)
   }));
 
+  res.set("Cache-Control","no-store");
   res.json({
     totalManagers: s.managers.length,
     paidFpl,

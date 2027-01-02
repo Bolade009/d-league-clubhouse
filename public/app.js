@@ -1014,15 +1014,16 @@ async function loadAdminOverview() {
         const isAdded = e.type === 'manager_added';
         const isSelf = p.selfRegistered || (existing && existing.selfRegistered);
         let actionHtml = '';
-        const code = (existing && existing.accessCode) || p.accessCode || '—';
         const teamMissing = (p.teamIdMissing || (existing && existing.teamIdMissing)) && ! (existing && existing.fpl && existing.fpl.teamId);
-        if (isAdded || existing) {
+        if (e.expunged) {
+          actionHtml = '<span class="px-2 py-1 text-xs rounded bg-red-900 text-red-200">EXPUNGED — ACCESS REVOKED</span>';
+        } else if (isAdded && !existing) {
+          actionHtml = '<span class="text-xs text-[#888]">Historical record — not active</span>';
+        } else if (existing) {
           actionHtml = `
             <div class="text-right">
               <div><span class="px-2 py-0.5 text-xs rounded ${isSelf ? 'bg-[#003322] text-[#00ff85]' : 'bg-[#003322] text-[#00ff85]'}">${isSelf ? 'SELF-REGISTERED' : (isAdded ? 'ADDED' : 'APPROVED')}</span>${teamMissing ? ' <span class="px-1 text-[9px] bg-red-900 text-red-300 rounded">MISSING TEAM ID - FIX</span>' : ''}</div>
-              <div class="font-mono text-sm mt-1">${code}</div>
-              <button onclick="navigator.clipboard.writeText('${code}');this.textContent='copied!'" class="mt-1 text-[10px] px-2 py-0.5 bg-[#00ff85] text-black rounded">copy code</button>
-              ${teamMissing ? `<button onclick="editManager('${email}', '${(existing && existing.displayName || p.name || '').replace(/'/g,'\\\'')}', '${(existing && existing.fplClubName || p.fplClubName || '').replace(/'/g,'\\\'')}', '${(existing && existing.uclClubName || '').replace(/'/g,'\\\'')}', '${(existing && existing.fpl && existing.fpl.teamId || p.fplId || '').replace(/'/g,'\\\'')}', '', '${code}');" class="mt-1 block text-[9px] px-2 py-0.5 bg-red-600 text-white rounded">FIX TEAM ID NOW</button>` : ''}
+              ${teamMissing ? `<button onclick="editManager('${email}', '${(existing && existing.displayName || p.name || '').replace(/'/g,'\\\'')}', '${(existing && existing.fplClubName || p.fplClubName || '').replace(/'/g,'\\\'')}', '${(existing && existing.uclClubName || '').replace(/'/g,'\\\'')}', '${(existing && existing.fpl && existing.fpl.teamId || p.fplId || '').replace(/'/g,'\\\'')}', '');" class="mt-1 block text-[9px] px-2 py-0.5 bg-red-600 text-white rounded">FIX TEAM ID NOW</button>` : ''}
             </div>`;
         } else {
           actionHtml = `<button data-name="${(p.name || '').replace(/"/g, '&quot;')}" data-email="${(p.email || '').replace(/"/g, '&quot;')}" data-club="${(p.fplClubName || '').replace(/"/g, '&quot;')}" data-fplid="${(p.fplId || '').replace(/"/g, '&quot;')}"
@@ -1049,9 +1050,6 @@ async function loadAdminOverview() {
       const p = e.payload || {};
       const when = (e.at || '').slice(11,16);
       let detail = p.name || p.email || JSON.stringify(p).slice(0,50);
-      if (e.type === 'manager_added' && p.accessCode) {
-        detail = `${p.name || p.email} — code: ${p.accessCode}`;
-      }
       return `<div class="text-[#aaa] py-0.5 text-[10px]">${e.type} — ${detail} <span class="text-[#666]">(${when})</span></div>`;
     }).join('') || '<div class="text-[#666]">No other recent activity</div>';
 
@@ -1067,11 +1065,10 @@ async function loadAdminOverview() {
         </div>`;
     }).join('') || '<div class="text-[#666] p-4">No active sponsorships</div>';
 
-    // Managers as clean cards with copy code
+    // Managers as clean cards; credentials remain private
     let mgrsHtml = (data.managers || []).map(m => {
       const fplStatus = m.fplPaid ? '✅ PAID' : '❌ NOT PAID';
       const uclStatus = m.uclPaid ? '✅ PAID' : '❌ NOT PAID';
-      const code = m.accessCode || '—';
       const isAdmin = m.email && m.email.toLowerCase() === 'bolade.oladejo@gmail.com';
       const club = m.fplClubName || (isAdmin ? 'Admin (no team)' : '—');
       const isProtected = !!(m._protectedRealPaid || m._recoveredFromPayments || m._restored || (m.email && (m.email.includes('recovered-') || m.email.includes('paid-'))));
@@ -1089,9 +1086,7 @@ async function loadAdminOverview() {
             <div class="text-[10px] font-mono text-[#aaa] mt-0.5">FPL TeamID: ${m.fplTeam && m.fplTeam.teamId ? m.fplTeam.teamId : '—'} | UCL: ${m.uclTeam && m.uclTeam.teamId ? m.uclTeam.teamId : '—'}</div>
           </div>
           <div class="text-right">
-            <div class="font-mono text-sm">${code}</div>
-            <button onclick="navigator.clipboard.writeText('${code}'); this.innerText='Copied!'; setTimeout(()=>this.innerText='Copy',1500)" class="mt-1 text-[10px] px-3 py-0.5 bg-[#222] hover:bg-[#333] rounded">Copy Code</button>
-            <button onclick="editManager('${(m.email||'').replace(/'/g,'\\\'')}', '${(m.displayName||'').replace(/'/g,'\\\'')}', '${(m.fplClubName||'').replace(/'/g,'\\\'')}', '${(m.uclClubName||m.ucl?.clubName||'').replace(/'/g,'\\\'')}', '${(m.fpl && m.fpl.teamId || '').replace(/'/g,'\\\'')}', '${(m.ucl && m.ucl.teamId || '').replace(/'/g,'\\\'')}', '${code.replace(/'/g,'\\\'')}')" class="mt-1 ml-1 text-[9px] px-2 py-0.5 bg-[#222] hover:bg-[#333] rounded">Edit</button>
+            <button onclick="editManager('${(m.email||'').replace(/'/g,'\\\'')}', '${(m.displayName||'').replace(/'/g,'\\\'')}', '${(m.fplClubName||'').replace(/'/g,'\\\'')}', '${(m.uclClubName||m.ucl?.clubName||'').replace(/'/g,'\\\'')}', '${(m.fpl && m.fpl.teamId || '').replace(/'/g,'\\\'')}', '${(m.ucl && m.ucl.teamId || '').replace(/'/g,'\\\'')}')" class="mt-1 ml-1 text-[9px] px-2 py-0.5 bg-[#222] hover:bg-[#333] rounded">Edit</button>
             ${reclaimBtn}
             ${!isAdmin ? `<button onclick="if(confirm('EXPUNGE ${ (m.displayName||'').replace(/'/g,'\\\'') }? They will be removed permanently and will not come back from backups. Ledger/payments stay as records only.')) deleteManager('${m.id || ''}', '${(m.email||'').replace(/'/g,'\\\'')}');" class="mt-1 ml-1 text-[9px] px-2 py-0.5 bg-red-900 text-white rounded">Expunge</button>` : ''}
           </div>
@@ -1782,12 +1777,10 @@ async function bulkUpdateIdsCsv() {
   for (const line of lines) {
     const [email, fplId, uclId] = line.split(',').map(x => x.trim());
     if (!email) continue;
-    const short = email.split('@')[0].replace(/[^a-z0-9]/g,'').slice(0,6).toUpperCase();
-    const code = `${short}-${Math.floor(1000+Math.random()*9000)}`;
     try {
       await fetchJSON('/api/admin/add-manager', {
         method: 'POST',
-        body: JSON.stringify({ email, fplId: fplId || '', uclId: uclId || '', name: email.split('@')[0], accessCode: code })
+        body: JSON.stringify({ email, fplId: fplId || '', uclId: uclId || '' })
       });
       updated++;
     } catch(e) {}
@@ -2567,6 +2560,8 @@ async function emergencySync() {
 
 async function reclaimPaidManager(managerId, currentName, currentClub) {
   if (!managerId) return;
+  const recoveryToken = prompt('Owner recovery authorization required. Enter your private EXPORT_TOKEN only in a trusted session:');
+  if (!recoveryToken) return;
   const name = prompt('Real display name for this paid manager:', currentName || '');
   if (!name) return;
   const email = prompt('Real email they will use to login:');
@@ -2580,6 +2575,7 @@ async function reclaimPaidManager(managerId, currentName, currentClub) {
   try {
     const res = await fetchJSON('/api/admin/restore-paid-manager', {
       method: 'POST',
+      headers: {'x-export-token': recoveryToken.trim()},
       body: JSON.stringify({ managerId, name, email, accessCode, fplClubName, fplId })
     });
     alert('✅ Paid record reclaimed!\n\n' + (res.message || '') + '\n\nThey can now log in with the new email + code.\nTheir payments, scores and winnings are preserved.');
@@ -2604,7 +2600,7 @@ async function deleteManager(id, email) {
   }
 }
 
-async function editManager(email, currentName, currentFplClub, currentUclClub, currentFplId, currentUclId, currentCode) {
+async function editManager(email, currentName, currentFplClub, currentUclClub, currentFplId, currentUclId) {
   if (!email) return alert('No email');
   const modal = $('modal');
   const content = $('modal-content');
@@ -2613,7 +2609,7 @@ async function editManager(email, currentName, currentFplClub, currentUclClub, c
       <div class="font-bold text-lg">Edit Manager — only change what you need</div>
       <div class="text-xs text-[#888]">UCL Club Name can be different from FPL. Team IDs critical for data. Edit one field at a time. Paid status & history preserved.</div>
       <div><label class="text-xs">Display Name</label><input id="edit-name" value="${currentName || ''}" class="w-full bg-[#111] border border-[#444] p-1 rounded text-sm"></div>
-      <div><label class="text-xs">Access Code</label><input id="edit-code" value="${currentCode || ''}" class="w-full bg-[#111] border border-[#444] p-1 rounded text-sm"></div>
+      <div class="text-xs text-[#888]">Access codes are private. Existing credentials cannot be viewed or changed from this form.</div>
       <div><label class="text-xs">FPL Club Name</label><input id="edit-club" value="${currentFplClub || ''}" class="w-full bg-[#111] border border-[#444] p-1 rounded text-sm"></div>
       <div><label class="text-xs">UCL Club / Team Name (separate, used in UCL mode)</label><input id="edit-uclclub" value="${currentUclClub || ''}" class="w-full bg-[#111] border border-[#444] p-1 rounded text-sm"></div>
       <div><label class="text-xs">FPL Team ID (exact from FPL)</label><input id="edit-fplid" value="${currentFplId || ''}" class="w-full bg-[#111] border border-[#444] p-1 rounded text-sm font-mono"></div>
@@ -2631,16 +2627,15 @@ async function editManager(email, currentName, currentFplClub, currentUclClub, c
 
 async function submitEditManager(email) {
   const name = $('edit-name') ? $('edit-name').value.trim() : '';
-  const accessCode = $('edit-code') ? $('edit-code').value.trim() : '';
   const fplClubName = $('edit-club') ? $('edit-club').value.trim() : '';
   const uclClubName = $('edit-uclclub') ? $('edit-uclclub').value.trim() : '';
   const fplId = $('edit-fplid') ? $('edit-fplid').value.trim() : '';
   const uclId = $('edit-uclid') ? $('edit-uclid').value.trim() : '';
-  if (!name && !accessCode && !fplClubName && !uclClubName && !fplId && !uclId) return alert('No changes');
+  if (!name && !fplClubName && !uclClubName && !fplId && !uclId) return alert('No changes');
   try {
     const res = await fetchJSON('/api/admin/add-manager', {
       method: 'POST',
-      body: JSON.stringify({ name, email, accessCode, fplId, uclId, fplClubName, uclClubName })
+      body: JSON.stringify({ name, email, fplId, uclId, fplClubName, uclClubName })
     });
     closeModal();
     alert('✅ Manager updated!\n' + (res.message || 'Details saved. Paid status preserved.'));
